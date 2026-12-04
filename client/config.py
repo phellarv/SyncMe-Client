@@ -5,7 +5,7 @@ import json
 import tomllib
 import unicodedata
 from pathlib import Path
-from typing import Optional, List
+from typing import Optional, List, Literal
 from urllib.parse import urlparse
 import httpx
 from pydantic import BaseModel, Field, model_validator, field_validator
@@ -29,6 +29,19 @@ _KEY_RE = re.compile(r"[\x21-\x7e]+")
 _BAD_HOST_CHARS = re.compile(r"[\s\x00-\x1f\x7f]")
 # client_id is sent verbatim in the X-Client-ID header.
 _CLIENT_ID_RE = re.compile(r"[A-Za-z0-9._-]{1,64}")
+# Server workspace ID rules: [A-Za-z0-9][A-Za-z0-9._-]{0,63}, excluding reserved names.
+_WORKSPACE_ID_RE = re.compile(r"[A-Za-z0-9][A-Za-z0-9._-]{0,63}")
+_RESERVED_WORKSPACES = frozenset({"objects", "archive"})
+
+
+def _validate_workspace_name(v: str) -> str:
+    if not isinstance(v, str) or not _WORKSPACE_ID_RE.fullmatch(v):
+        raise ValueError(
+            "Workspace name must be 1-64 characters matching [A-Za-z0-9][A-Za-z0-9._-]{0,63}"
+        )
+    if v in _RESERVED_WORKSPACES:
+        raise ValueError(f"Workspace name '{v}' is reserved")
+    return v
 
 _NO_KEY_MESSAGE = (
     "No API key configured. Create one on the server with "
@@ -115,9 +128,14 @@ def check_server_config(server: ServerConfig) -> None:
 class DirectoryConfig(BaseModel):
     name: str = "default"
     local_path: Path = Field(default_factory=lambda: Path("~/.syncme_data").expanduser())
-    conflict_strategy: str = "ask"
+    conflict_strategy: Literal["ask", "server", "local", "both"] = "ask"
     replace_symlinks: bool = False
     exceptions: List[str] = Field(default_factory=list)
+
+    @field_validator("name")
+    @classmethod
+    def validate_name(cls, v: str) -> str:
+        return _validate_workspace_name(v)
 
     @field_validator("exceptions", mode="before")
     @classmethod
@@ -151,7 +169,12 @@ class FileConfig(BaseModel):
     workspace: str = "files"
     remote_path: Optional[str] = None
     replace_symlinks: bool = False
-    conflict_strategy: str = "ask"
+    conflict_strategy: Literal["ask", "server", "local", "both"] = "ask"
+
+    @field_validator("workspace")
+    @classmethod
+    def validate_workspace(cls, v: str) -> str:
+        return _validate_workspace_name(v)
 
     @model_validator(mode='after')
     def expand_local_path(self):
@@ -220,15 +243,21 @@ def get_config_path() -> Path:
         return Path(env_path).expanduser()
     return Path("~/.config/SyncMe/config.toml").expanduser()
 
-def warn_if_config_loose(path: Optional[Path] = None) -> None:
-    """The config file holds the API key: tell the user when group or others can read it."""
+def warn_if_config_loose(path: Optional[Path] = None, *, strict: bool = False) -> None:
+    """The config file holds the API key: tell the user when group or others can read it.
+
+    When `strict=True` (or `SYNCME_STRICT_CONFIG_PERMS=1`), raises ConfigError to fail closed.
+    """
     p = path or get_config_path()
     try:
         mode = os.stat(p).st_mode
     except OSError:
         return  # missing or unreadable: nothing to warn about
     if mode & 0o077:
-        print(f"Warning: config file {p} is accessible by group or others (mode {oct(mode & 0o777)}); run: chmod 600 {p}", file=sys.stderr)
+        msg = f"config file {p} is accessible by group or others (mode {oct(mode & 0o777)}); run: chmod 600 {p}"
+        if strict or os.getenv("SYNCME_STRICT_CONFIG_PERMS", "").strip().lower() in ("1", "true", "yes"):
+            raise ConfigError(msg)
+        print(f"Warning: {msg}", file=sys.stderr)
 
 def get_central_state_dir() -> Path:
     p = Path("~/.local/share/SyncMe/state").expanduser()
@@ -268,6 +297,8 @@ def load_config(path: Optional[Path] = None) -> ClientConfig:
     if p.exists():
         with open(p, "rb") as f:
             data = tomllib.load(f)
+        if "directories" not in data and data.get("files"):
+            data["directories"] = []
         config = ClientConfig(**data)
     else:
         config = ClientConfig()
@@ -279,6 +310,8 @@ def load_config(path: Optional[Path] = None) -> ClientConfig:
     if "SYNCME_CLIENT_ID" in os.environ:
         config.server.client_id = os.environ["SYNCME_CLIENT_ID"]
     if "SYNCME_SYNC_DIR" in os.environ:
+        if not config.directories:
+            raise ConfigError("SYNCME_SYNC_DIR is set, but no directories are configured.")
         config.directories[0].local_path = Path(os.environ["SYNCME_SYNC_DIR"]).expanduser()
     if "SYNCME_REQUEST_TIMEOUT" in os.environ:
         config.server.request_timeout = float(os.environ["SYNCME_REQUEST_TIMEOUT"])

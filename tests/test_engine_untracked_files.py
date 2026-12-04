@@ -159,7 +159,7 @@ async def test_untracked_file_with_different_hash_goes_through_conflict_flow(mak
 
 @pytest.mark.asyncio
 @pytest.mark.parametrize("missing", ["absent", "empty"])
-async def test_untracked_file_with_unknown_server_hash_is_a_conflict(make_engine, root, notify, missing):
+async def test_untracked_file_with_unknown_server_hash_is_rejected(make_engine, root, notify, missing):
     engine = make_engine()
     f = root / "doc.txt"
     f.write_bytes(PAYLOAD)  # equal bytes, but the server gave no hash to prove it
@@ -174,11 +174,10 @@ async def test_untracked_file_with_unknown_server_hash_is_a_conflict(make_engine
     await asyncio.gather(*engine._tasks)
 
     engine.api.download_file.assert_awaited_once_with("doc.txt")
-    conflicts = list(root.glob("doc.conflict.*.txt"))
-    assert len(conflicts) == 1 and conflicts[0].read_bytes() == PAYLOAD
+    assert list(root.glob("doc.conflict.*.txt")) == []
     assert f.read_bytes() == PAYLOAD
-    notify.assert_called_once()
-    assert engine.db.get_file("doc.txt")["server_revision"] == 2
+    notify.assert_not_called()
+    assert engine.db.get_last_server_revision() == STORED_REV
 
 
 @pytest.mark.asyncio

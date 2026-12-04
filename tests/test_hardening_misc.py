@@ -111,7 +111,7 @@ async def test_paths_passed_to_meld_stay_unmodified(tmp_path):
     name = "<b>" + "n" * 200 + "&.txt"
     _, cmds = await notify(tmp_path, name=name, action="meld")
     meld = [c for c in cmds if c[0] == "meld"]
-    assert meld == [["meld", str(tmp_path / name), str(tmp_path / "doc.conflict.1.txt")]]
+    assert meld == [["meld", "--", str(tmp_path / name), str(tmp_path / "doc.conflict.1.txt")]]
 
 
 # --- config permission warning ----------------------------------------------------------------

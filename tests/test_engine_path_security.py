@@ -76,7 +76,7 @@ async def test_unsafe_entry_is_skipped_but_valid_entry_still_syncs(env):
     engine, root, tmp = env
     engine.api.get_state.return_value = _state(
         {"path": "../bad.txt", "revision": 1, "is_deleted": False},
-        {"path": "good.txt", "revision": 2, "is_deleted": False},
+        {"path": "good.txt", "revision": 2, "is_deleted": False, "sha256": hashlib.sha256(b"payload").hexdigest()},
     )
     await engine.reconcile()
     assert (root / "good.txt").read_bytes() == b"payload"
@@ -115,7 +115,7 @@ async def test_initial_sync_skips_unsafe_remote_paths(env):
     engine.db.set_initialized(False)
     engine.api.get_state.return_value = _state(
         {"path": "../bad.txt", "revision": 1, "is_deleted": False, "sha256": "x"},
-        {"path": "ok.txt", "revision": 2, "is_deleted": False},
+        {"path": "ok.txt", "revision": 2, "is_deleted": False, "sha256": hashlib.sha256(b"payload").hexdigest()},
     )
     summary = await engine.initial_sync()
     assert not (tmp / "bad.txt").exists()

@@ -338,8 +338,8 @@ def test_repeated_conflict_archives_previous_conflict_file_and_bounds_filename_l
     cid2 = db.record_conflict("sync", "doc.txt", str(server_f), str(c2))
     assert cid1 == cid2
 
-    # First conflict file still exists AND was archived into .syncme/archive/
-    assert c1.read_bytes() == b"conflict version 1"
+    # First conflict file was archived into .syncme/archive/ and removed from the working tree
+    assert not c1.exists()
     archive_dir = sync_dir / ".syncme" / "archive"
     archived = list(archive_dir.glob("doc.conflict.1000.txt_*"))
     assert len(archived) == 1

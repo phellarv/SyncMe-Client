@@ -171,7 +171,7 @@ async def test_watcher_atomic_rename_from_ignored(tmp_path: Path):
     sync_dir = tmp_path / "sync_dir"
     sync_dir.mkdir()
     
-    tmp_file = sync_dir / ".syncme-tmp-test"
+    tmp_file = sync_dir / ".target.txt.swp"
     tmp_file.write_text("content")
     
     watcher = Watcher(sync_dir, debounce_seconds=0.1)
@@ -190,6 +190,77 @@ async def test_watcher_atomic_rename_from_ignored(tmp_path: Path):
 
         await asyncio.wait_for(collect_events(), timeout=2.0)
         assert ("target.txt", "modified") in events
+    finally:
+        watcher.stop()
+
+
+@pytest.mark.asyncio
+async def test_watcher_suppresses_syncme_tmp_rename(tmp_path: Path):
+    """Regression #73: atomic download renames (.syncme-tmp-* -> target) must not self-trigger watcher."""
+    sync_dir = tmp_path / "sync_dir"
+    sync_dir.mkdir()
+
+    tmp_file = sync_dir / ".syncme-tmp-abc123"
+    tmp_file.write_text("downloaded")
+
+    watcher = Watcher(sync_dir, debounce_seconds=0.1)
+    watcher.start()
+    try:
+        target_file = sync_dir / "target.txt"
+        tmp_file.rename(target_file)
+
+        # Trigger an unrelated real file to flush any queued events
+        (sync_dir / "other.txt").write_text("real")
+
+        events = set()
+        async def collect_until_other():
+            async for batch in watcher.get_batches():
+                events.update(batch)
+                if ("other.txt", "modified") in events:
+                    break
+
+        await asyncio.wait_for(collect_until_other(), timeout=2.0)
+        assert ("other.txt", "modified") in events
+        assert ("target.txt", "modified") not in events
+    finally:
+        watcher.stop()
+
+
+def test_watcher_on_event_handles_closed_loop_without_runtime_error(tmp_path: Path):
+    """Regression #73: _on_event must guard call_soon_threadsafe against RuntimeError on loop shutdown."""
+    class ClosingLoop:
+        def is_closed(self):
+            return False
+        def call_soon_threadsafe(self, *args, **kwargs):
+            raise RuntimeError("Event loop is closed")
+
+    watcher = Watcher(tmp_path, debounce_seconds=0.1)
+    watcher._loop = ClosingLoop()
+    # Must not raise RuntimeError
+    watcher._on_event("a.txt", "modified")
+
+
+@pytest.mark.asyncio
+async def test_watcher_handles_dir_deleted_event(tmp_path: Path):
+    """Regression #73: directory deletion emits a deleted event for the directory."""
+    sync_dir = tmp_path / "sync_dir"
+    sub = sync_dir / "sub"
+    sub.mkdir(parents=True)
+
+    watcher = Watcher(sync_dir, debounce_seconds=0.1)
+    watcher.start()
+    try:
+        sub.rmdir()
+
+        events = set()
+        async def collect():
+            async for batch in watcher.get_batches():
+                events.update(batch)
+                if ("sub", "deleted") in events:
+                    break
+
+        await asyncio.wait_for(collect(), timeout=2.0)
+        assert ("sub", "deleted") in events
     finally:
         watcher.stop()
 

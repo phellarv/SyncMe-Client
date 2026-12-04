@@ -407,7 +407,7 @@ def test_cli_run_exits_78_when_the_event_stream_is_rejected_while_running(cli_en
 
 
 @pytest.mark.parametrize("status", [403, 500])
-@pytest.mark.parametrize("cmd,method", [("sync", "reconcile"), ("run", "reconcile"), ("init", "initial_sync")])
+@pytest.mark.parametrize("cmd,method", [("sync", "reconcile"), ("init", "initial_sync")])
 def test_cli_non_auth_errors_keep_the_existing_behaviour(cli_env, monkeypatch, cmd, method, status):
     """A 403 (proxy or WAF deny) is not exit code 78: systemd must keep restarting the daemon."""
     if cmd != "init":

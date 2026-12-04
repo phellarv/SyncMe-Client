@@ -116,30 +116,66 @@ class LocalDB:
             """, ("1" if val else "0",))
 
 
-    def record_conflict(self, workspace: str, rel_path: str, server_file: str, conflict_file: str) -> int:
+    def record_conflict(
+        self,
+        workspace: str,
+        rel_path: str,
+        server_file: str,
+        conflict_file: str,
+        archive_root: Optional[Path] = None,
+    ) -> int:
         import time
-        with self.conn:
-            cur = self.conn.execute("SELECT id, conflict_file FROM conflicts WHERE workspace = ? AND rel_path = ? AND status = 'pending'", (workspace, rel_path))
+        prev_to_archive: Optional[str] = None
+        self.conn.execute("BEGIN IMMEDIATE")
+        try:
+            cur = self.conn.execute(
+                "SELECT id, conflict_file FROM conflicts WHERE workspace = ? AND rel_path = ? AND status = 'pending'",
+                (workspace, rel_path),
+            )
             row = cur.fetchone()
             if row:
                 conflict_id = row['id']
                 prev_conflict = row['conflict_file']
                 if prev_conflict and prev_conflict != conflict_file:
-                    try:
-                        prev_path = Path(prev_conflict)
-                        if prev_path.is_file():
-                            from client.archive import archive_file
-                            archive_file(prev_path.parent, prev_path.name)
-                    except Exception:
-                        pass
-                self.conn.execute("UPDATE conflicts SET server_file = ?, conflict_file = ?, detected_at = ? WHERE id = ?", (server_file, conflict_file, time.time(), conflict_id))
-                return conflict_id
+                    prev_to_archive = prev_conflict
+                self.conn.execute(
+                    "UPDATE conflicts SET server_file = ?, conflict_file = ?, detected_at = ? WHERE id = ?",
+                    (server_file, conflict_file, time.time(), conflict_id),
+                )
             else:
                 cur = self.conn.execute(
                     "INSERT INTO conflicts (workspace, rel_path, server_file, conflict_file, detected_at) VALUES (?, ?, ?, ?, ?)",
-                    (workspace, rel_path, server_file, conflict_file, time.time())
+                    (workspace, rel_path, server_file, conflict_file, time.time()),
                 )
-                return cur.lastrowid
+                conflict_id = cur.lastrowid
+            self.conn.commit()
+        except Exception:
+            self.conn.rollback()
+            raise
+
+        if prev_to_archive:
+            try:
+                prev_path = Path(prev_to_archive)
+                if prev_path.is_file():
+                    from client.archive import archive_file
+                    root = Path(archive_root) if archive_root is not None else None
+                    if root is None and self.db_path.parent.name == ".syncme":
+                        root = self.db_path.parent.parent
+                    archived = None
+                    if root is not None:
+                        try:
+                            rel_prev = prev_path.resolve().relative_to(root.resolve()).as_posix()
+                            archived = archive_file(root, rel_prev)
+                        except ValueError:
+                            archived = archive_file(prev_path.parent, prev_path.name)
+                    else:
+                        archived = archive_file(prev_path.parent, prev_path.name)
+                    if archived is not None:
+                        prev_path.unlink(missing_ok=True)
+            except Exception:
+                pass
+
+        return conflict_id
 
     def get_conflict(self, conflict_id: int) -> Optional[Dict[str, Any]]:
         cur = self.conn.execute("SELECT * FROM conflicts WHERE id = ?", (conflict_id,))

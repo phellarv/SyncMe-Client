@@ -48,7 +48,7 @@ SyncMe-Client uses `pytest` and `pytest-asyncio`.
 
 Run tests:
 ```bash
-uv run pytest
+uv run --extra dev pytest
 # or with active virtual environment:
 pytest tests/ -v
 ```

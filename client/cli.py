@@ -1,5 +1,9 @@
-from client.conflicts import format_inline_diff
+from client.conflicts import format_inline_diff, sanitize_terminal_text
+from contextlib import asynccontextmanager
 import json
+import os
+import signal
+import unicodedata
 import click
 import asyncio
 from pathlib import Path
@@ -12,10 +16,13 @@ from client.engine import SyncEngine
 from client.archive import list_archive, restore_file
 from client.errors import EXIT_AUTH, is_auth_error
 
-def _get_engines(directory=None):
+def _get_engines(directory=None, *, read_only: bool = False):
     engines = []
     for d_conf in settings.directories:
         if directory and d_conf.name != directory:
+            continue
+        if read_only:
+            engines.append((d_conf, None))
             continue
         sync_dir = d_conf.local_path
         sync_dir.mkdir(parents=True, exist_ok=True)
@@ -32,7 +39,6 @@ def _get_engines(directory=None):
     for workspace, files in files_by_workspace.items():
         if directory and workspace != directory:
             continue
-        from client.file_engine import FileGroupEngine
         from client.config import get_central_state_dir
         
         class DummyConf:
@@ -42,7 +48,17 @@ def _get_engines(directory=None):
                 self.local_path = local_path
                 self.replace_symlinks = False
                 self.exceptions = []
-                
+
+        if read_only:
+            class _ReadOnlyFilesTarget:
+                def __init__(self, target_files):
+                    self.files = target_files
+
+            d_conf = DummyConf(workspace, files[0].conflict_strategy, Path("~/.local/share/SyncMe/state").expanduser())
+            engines.append((d_conf, _ReadOnlyFilesTarget(files)))
+            continue
+
+        from client.file_engine import FileGroupEngine
         d_conf = DummyConf(workspace, files[0].conflict_strategy, get_central_state_dir())
         
         db_path = get_central_state_dir() / f"{workspace}.db"
@@ -53,10 +69,75 @@ def _get_engines(directory=None):
 
     return engines
 
-def _run_guarded(coro):
-    """Like asyncio.run, but a rejected key (HTTP 401) ends with one clear message and exit code 78."""
+
+def _close_engine_db(engine) -> None:
+    if engine is not None and hasattr(engine, "db") and hasattr(engine.db, "close"):
+        try:
+            engine.db.close()
+        except Exception:
+            pass
+
+
+async def _close_engine(engine) -> None:
+    _close_engine_db(engine)
+    if engine is not None and hasattr(engine, "api") and hasattr(engine.api, "close"):
+        try:
+            res = engine.api.close()
+            if asyncio.iscoroutine(res):
+                await res
+        except Exception:
+            pass
+
+
+async def _close_engines(engines) -> None:
+    for _, engine in engines:
+        await _close_engine(engine)
+
+
+def _close_engines_sync(engines) -> None:
+    async def _close_all():
+        await _close_engines(engines)
     try:
-        return asyncio.run(coro)
+        asyncio.run(_close_all())
+    except Exception:
+        for _, engine in engines:
+            _close_engine_db(engine)
+
+def _run_guarded(coro):
+    """Like asyncio.run, but handles SIGTERM gracefully and maps HTTP 401 to exit code 78."""
+    async def _with_sigterm():
+        loop = asyncio.get_running_loop()
+        task = asyncio.current_task()
+        sigterm_installed = False
+        sigterm_received = False
+
+        def _on_sigterm():
+            nonlocal sigterm_received
+            sigterm_received = True
+            if task is not None:
+                task.cancel()
+
+        if hasattr(signal, "SIGTERM"):
+            try:
+                loop.add_signal_handler(signal.SIGTERM, _on_sigterm)
+                sigterm_installed = True
+            except (NotImplementedError, RuntimeError, ValueError):
+                pass
+        try:
+            return await coro
+        except asyncio.CancelledError:
+            if sigterm_received:
+                return None
+            raise
+        finally:
+            if sigterm_installed:
+                try:
+                    loop.remove_signal_handler(signal.SIGTERM)
+                except (NotImplementedError, RuntimeError, ValueError):
+                    pass
+
+    try:
+        return asyncio.run(_with_sigterm())
     except Exception as e:
         if is_auth_error(e):
             click.secho("Error: the server rejected the API key (HTTP 401). The key may have been revoked: "
@@ -65,8 +146,8 @@ def _run_guarded(coro):
         raise
 
 def _require_server_config():
-    warn_if_config_loose()  # before the checks, so the warning also shows when they fail
     try:
+        warn_if_config_loose()  # before the checks, so the warning also shows when they fail
         check_server_config(settings.server)
     except ConfigError as e:
         click.secho(f"Error: {e}", fg="red", bold=True)
@@ -93,7 +174,7 @@ def init(directory, conflict_strategy):
     engines = _get_engines(directory)
     if not engines:
         click.echo(f"Directory '{directory}' not found in config.")
-        return
+        sys.exit(1)
 
     # Set by S/L at the prompt; applies to every remaining conflict in this run, across directories.
     apply_to_all = None
@@ -113,9 +194,19 @@ def init(directory, conflict_strategy):
             click.echo(f"[{d_conf.name}] Conflict detected for: {rel_path}")
             click.echo(f"  Local:  size={local_file.get('size')}, mtime={local_file.get('mtime')}")
             click.echo(f"  Server: size={server_file.get('size')}, mtime={server_file.get('mtime')}")
+            effective_strategy = conflict_strategy
+            if not effective_strategy:
+                files = getattr(engine, "files", None)
+                if isinstance(files, (list, tuple)):
+                    for f_conf in files:
+                        if f_conf.remote_path == rel_path:
+                            effective_strategy = f_conf.conflict_strategy
+                            break
+            if not effective_strategy:
+                effective_strategy = strategy
             default_choice = None
-            if strategy != 'ask':
-                default_choice = strategy[0]
+            if effective_strategy != 'ask':
+                default_choice = effective_strategy[0]
             
             choice = click.prompt("Choose action: [s]erver wins, [l]ocal wins, [b]oth (keep local as .conflict), "
                                   "[S]erver wins for all remaining, [L]ocal wins for all remaining",
@@ -133,10 +224,14 @@ def init(directory, conflict_strategy):
             click.echo(f"  Unchanged:  {summary['unchanged']}")
             click.echo(f"  Failed:     {summary.get('failed', 0)}")
         finally:
-            await engine.api.close()
+            await _close_engine(engine)
 
-    for d_conf, engine in engines:
-        _run_guarded(_init_engine(d_conf, engine))
+    try:
+        for d_conf, engine in engines:
+            _run_guarded(_init_engine(d_conf, engine))
+    finally:
+        for _, engine in engines:
+            _close_engine_db(engine)
 
 @cli.command()
 @click.option('--directory', '-d', help="Specific directory to run")
@@ -146,17 +241,20 @@ def run(directory):
     engines = _get_engines(directory)
     if not engines:
         click.echo(f"Directory '{directory}' not found in config.")
-        return
+        sys.exit(1)
         
-    for d_conf, engine in engines:
-        check_initialized(engine, d_conf.name)
+    try:
+        for d_conf, engine in engines:
+            check_initialized(engine, d_conf.name)
+    except SystemExit:
+        _close_engines_sync(engines)
+        raise
         
     async def _run_all():
         try:
             await asyncio.gather(*[engine.run() for _, engine in engines])
         finally:
-            for _, engine in engines:
-                await engine.api.close()
+            await _close_engines(engines)
 
     _run_guarded(_run_all())
 
@@ -168,27 +266,67 @@ def sync(directory):
     engines = _get_engines(directory)
     if not engines:
         click.echo(f"Directory '{directory}' not found in config.")
-        return
+        sys.exit(1)
 
     async def _sync_engine(d_conf, engine):
-        check_initialized(engine, d_conf.name)
         try:
+            check_initialized(engine, d_conf.name)
             await engine.reconcile()
             click.echo(f"[{d_conf.name}] Sync complete")
         finally:
-            await engine.api.close()
+            await _close_engine(engine)
 
-    for d_conf, engine in engines:
-        _run_guarded(_sync_engine(d_conf, engine))
+    try:
+        for d_conf, engine in engines:
+            _run_guarded(_sync_engine(d_conf, engine))
+    finally:
+        for _, engine in engines:
+            _close_engine_db(engine)
 
 @cli.command()
 @click.option('--directory', '-d', help="Specific directory to check status")
 def status(directory):
     """Print sync status"""
-    engines = _get_engines(directory)
-    for d_conf, engine in engines:
-        files = engine.db.get_all_files()
+    from collections import defaultdict
+    matched = False
+    for d_conf in settings.directories:
+        if directory and d_conf.name != directory:
+            continue
+        matched = True
+        db_path = d_conf.local_path / ".syncme" / "local_state.db"
+        if db_path.exists():
+            db = LocalDB(db_path)
+            try:
+                files = db.get_all_files()
+            finally:
+                db.close()
+        else:
+            files = []
         click.echo(f"[{d_conf.name}] Tracking {len(files)} files.")
+
+    files_by_workspace = defaultdict(list)
+    for f_conf in settings.files:
+        files_by_workspace[f_conf.workspace].append(f_conf)
+
+    state_dir = Path("~/.local/share/SyncMe/state").expanduser()
+    for workspace in files_by_workspace:
+        if directory and workspace != directory:
+            continue
+        matched = True
+        db_path = state_dir / f"{workspace}.db"
+        if db_path.exists():
+            db = LocalDB(db_path)
+            try:
+                files = db.get_all_files()
+            finally:
+                db.close()
+        else:
+            files = []
+        click.echo(f"[{workspace}] Tracking {len(files)} files.")
+
+    if directory and not matched:
+        click.echo(f"Directory '{directory}' not found in config.")
+        sys.exit(1)
 
 def _path_status(path: Path) -> str:
     try:
@@ -269,7 +407,10 @@ def _get_archive_dirs(d_conf, engine) -> list[Path]:
 @click.option('--directory', '-d', help="Specific directory to list archive")
 def archive_list(directory):
     """List archived files"""
-    engines = _get_engines(directory)
+    engines = _get_engines(directory, read_only=True)
+    if directory and not engines:
+        click.echo(f"Directory '{directory}' not found in config.")
+        sys.exit(1)
     for d_conf, engine in engines:
         archives = []
         for base_dir in _get_archive_dirs(d_conf, engine):
@@ -280,23 +421,22 @@ def archive_list(directory):
 
 @archive.command(name="restore")
 @click.argument("archive_name")
-@click.argument("target_path", required=False)
+@click.argument("target_path")
 @click.option('--directory', '-d', help="Specific directory to restore from")
 def archive_restore(archive_name, target_path, directory):
     """Restore file"""
-    engines = _get_engines(directory)
+    from client.pathsafe import UnsafePathError
+    engines = _get_engines(directory, read_only=True)
     if not engines:
         click.echo(f"Directory '{directory}' not found in config.")
-        return
+        sys.exit(1)
         
     if len(engines) > 1:
         click.echo("Multiple directories found. Please specify --directory for restore.")
-        return
+        sys.exit(1)
         
     d_conf, engine = engines[0]
     
-    if target_path is None:
-        target_path = archive_name.rsplit("_", 1)[0].replace("__", "/")
     restored = False
     last_err = None
     for base_dir in _get_archive_dirs(d_conf, engine):
@@ -304,10 +444,11 @@ def archive_restore(archive_name, target_path, directory):
             restore_file(base_dir, archive_name, target_path)
             restored = True
             break
-        except FileNotFoundError as e:
+        except (FileNotFoundError, UnsafePathError) as e:
             last_err = e
     if not restored and last_err is not None:
-        raise last_err
+        click.secho(f"Error: {last_err}", fg="red", bold=True)
+        sys.exit(1)
     click.echo(f"Restored {archive_name} to {target_path} in {d_conf.name}")
 
 
@@ -420,6 +561,7 @@ def conflicts_count(format):
 @conflicts.command(name="resolve")
 def conflicts_resolve():
     """Interactively resolve conflicts"""
+    _require_server_config()
     dbs = get_local_dbs()
 
     async def _async_resolve():
@@ -468,6 +610,8 @@ def conflicts_resolve():
                         if not success:
                             click.echo("Failed to resolve conflict.")
                     except Exception as e:
+                        if is_auth_error(e):
+                            raise
                         click.echo(f"Error during resolution: {e}")
             return found
         finally:
@@ -478,21 +622,48 @@ def conflicts_resolve():
                         await res2
 
     try:
-        found = asyncio.run(_async_resolve())
+        found = _run_guarded(_async_resolve())
         if not found:
             click.echo("No pending conflicts found.")
     finally:
         _close_dbs(dbs)
 
-def _find_file_in_engines(engines, file_path):
-    file_path_obj = Path(file_path).resolve()
+def _resolve_preserve_leaf(path: Path | str) -> Path:
+    p = Path(os.path.abspath(path))
+    if p == p.parent:
+        return p.resolve()
+    return p.parent.resolve() / p.name
+
+
+@asynccontextmanager
+async def _acquire_engine_lock(engine):
+    lock = getattr(engine, "_lock", None)
+    if isinstance(lock, asyncio.Lock):
+        async with lock:
+            yield
+    else:
+        yield
+
+
+def _get_replace_symlinks(engine, resolved_path: str) -> bool:
+    files = getattr(engine, "files", None)
+    if isinstance(files, (list, tuple)):
+        for f_conf in files:
+            if str(f_conf.remote_path).replace("\\", "/") == resolved_path:
+                return bool(getattr(f_conf, "replace_symlinks", False))
+    return bool(getattr(engine, "replace_symlinks", False))
+
+
+def _find_file_in_engines(engines, file_path, *, workspace_relative: bool = False):
+    file_path_obj = _resolve_preserve_leaf(file_path)
     # 1. Exact match against standalone configured files first
     for d_conf, engine in engines:
         files = getattr(engine, "files", None)
         if isinstance(files, (list, tuple)):
             for f_conf in files:
-                if Path(f_conf.local_path).resolve() == file_path_obj:
-                    return engine, str(f_conf.remote_path).replace("\\", "/"), Path(f_conf.local_path).resolve()
+                local_target = _resolve_preserve_leaf(f_conf.local_path)
+                if local_target == file_path_obj:
+                    return engine, str(f_conf.remote_path).replace("\\", "/"), local_target
     # 2. Directory prefix match for directory sync engines
     for d_conf, engine in engines:
         files = getattr(engine, "files", None)
@@ -505,6 +676,29 @@ def _find_file_in_engines(engines, file_path):
             return engine, resolved_path, file_path_obj
         except ValueError:
             pass
+    # 3. Workspace-relative fallback when -d/--directory is explicitly specified
+    if workspace_relative and not Path(file_path).is_absolute():
+        from client.pathsafe import UnsafePathError, safe_join
+
+        raw_rel = str(file_path).replace("\\", "/")
+        norm_rel = unicodedata.normalize("NFC", raw_rel.lstrip("/"))
+        for d_conf, engine in engines:
+            files = getattr(engine, "files", None)
+            if isinstance(files, (list, tuple)):
+                for f_conf in files:
+                    if str(f_conf.remote_path).replace("\\", "/") == norm_rel:
+                        return engine, str(f_conf.remote_path).replace("\\", "/"), _resolve_preserve_leaf(f_conf.local_path)
+        for d_conf, engine in engines:
+            files = getattr(engine, "files", None)
+            if isinstance(files, (list, tuple)):
+                continue
+            local_path = Path(d_conf.local_path).resolve()
+            try:
+                candidate = safe_join(local_path, raw_rel)
+                rel_path = candidate.relative_to(local_path)
+                return engine, unicodedata.normalize("NFC", str(rel_path).replace("\\", "/")), candidate
+            except (UnsafePathError, ValueError):
+                pass
     return None, None, None
 
 @cli.command()
@@ -517,10 +711,11 @@ def history(file_path: str, limit: int, directory: str):
     engines = _get_engines(directory)
     if not engines:
         click.echo(f"Directory '{directory}' not found in config.")
-        return
+        sys.exit(1)
         
-    engine_match, resolved_path, _ = _find_file_in_engines(engines, file_path)
+    engine_match, resolved_path, _ = _find_file_in_engines(engines, file_path, workspace_relative=bool(directory))
     if not engine_match:
+        _close_engines_sync(engines)
         click.echo(f"File {file_path} is not in any configured sync directory.")
         sys.exit(1)
         
@@ -528,14 +723,14 @@ def history(file_path: str, limit: int, directory: str):
         try:
             result = await engine.api.get_history(path, limit=limit)
             
-            click.echo(f"History for {path}:")
+            click.echo(f"History for {sanitize_terminal_text(path)}:")
             click.echo(f"{'Revision':<10} | {'Timestamp':<25} | {'Size':<10} | {'Client':<20} | {'Deleted':<10}")
             click.echo("-" * 85)
             
             import datetime
             for rev in result.get("history", []):
                 deleted_str = "Yes" if rev.get("is_deleted") else "No"
-                client_str = rev.get("client_name") or "Unknown"
+                client_str = sanitize_terminal_text(str(rev.get("client_name") or "Unknown"))
                 created_at = rev.get("created_at")
                 ts_str = datetime.datetime.fromtimestamp(created_at).isoformat(sep=" ", timespec="seconds") if created_at else "N/A"
                 
@@ -547,15 +742,12 @@ def history(file_path: str, limit: int, directory: str):
                     f"{deleted_str:<10}"
                 )
         except Exception as e:
+            if is_auth_error(e):
+                raise
             click.echo(f"Error fetching history: {e}")
             sys.exit(1)
         finally:
-            if hasattr(engine, "db") and hasattr(engine.db, "close"):
-                try:
-                    engine.db.close()
-                except Exception:
-                    pass
-            await engine.api.close()
+            await _close_engines(engines)
             
     _run_guarded(_get_history(engine_match, resolved_path, limit))
 
@@ -569,76 +761,79 @@ def restore(file_path: str, revision: int, directory: str):
     engines = _get_engines(directory)
     if not engines:
         click.echo(f"Directory '{directory}' not found in config.")
-        return
+        sys.exit(1)
         
-    engine_match, resolved_path, target_local_path = _find_file_in_engines(engines, file_path)
+    engine_match, resolved_path, target_local_path = _find_file_in_engines(
+        engines, file_path, workspace_relative=bool(directory)
+    )
     if not engine_match:
+        _close_engines_sync(engines)
         click.echo(f"File {file_path} is not in any configured sync directory.")
         sys.exit(1)
         
     async def _restore(engine, path, rev, local_target):
         new_rev = None
         try:
-            local_file = engine.db.get_file(path)
-            expected_revision = local_file.get("server_revision") if local_file else None
-            
-            result = await engine.api.restore_history(path, rev, expected_revision=expected_revision)
-            new_rev = result.get("revision") if result.get("revision") is not None else result.get("new_revision")
-            expected_sha256 = result.get("sha256")
-            
-            content = await engine.api.download_file(path)
-            from client.pathsafe import sha256_matches
-            if not sha256_matches(content, expected_sha256):
-                raise ValueError(f"Hash mismatch for restored file {path}")
-            
-            import tempfile
-            import os
-            import hashlib
-            import stat as stat_module
-            
-            old_mode = None
-            if local_target.exists():
-                try:
-                    old_mode = stat_module.S_IMODE(local_target.stat().st_mode)
-                except OSError:
-                    pass
-            
-            local_target.parent.mkdir(parents=True, exist_ok=True)
-            tmp = tempfile.NamedTemporaryFile(dir=local_target.parent, prefix=".syncme-tmp-", delete=False)
-            tmp_path = Path(tmp.name)
-            try:
-                with tmp:
-                    tmp.write(content)
-                    tmp.flush()
-                    os.fsync(tmp.fileno())
-                if old_mode is not None:
-                    try:
-                        os.chmod(tmp_path, old_mode)
-                    except OSError:
-                        pass
-                tmp_path.replace(local_target)
-            except Exception:
-                tmp_path.unlink(missing_ok=True)
-                raise
+            replace_symlinks = _get_replace_symlinks(engine, path)
+            async with _acquire_engine_lock(engine):
+                if local_target.is_symlink() and not replace_symlinks:
+                    click.echo(f"Error: refusing to overwrite local symlink {local_target} (replace_symlinks is disabled).")
+                    sys.exit(1)
+
+                local_file = engine.db.get_file(path)
+                expected_revision = local_file.get("server_revision") if local_file else None
                 
-            sha = hashlib.sha256(content).hexdigest()
-            stat = local_target.stat()
-            engine.db.upsert_file(path, sha, stat.st_size, stat.st_mtime, new_rev, False)
-            
-            click.echo(f"Successfully restored {path} to revision {rev}. Server created new revision {new_rev}.")
+                result = await engine.api.restore_history(path, rev, expected_revision=expected_revision)
+                new_rev = result.get("revision") if result.get("revision") is not None else result.get("new_revision")
+                expected_sha256 = result.get("sha256")
+                stat_mtime = local_file.get("mtime") if isinstance(local_file, dict) else None
+
+                use_stream = (
+                    isinstance(engine.api, APIClient)
+                    and "download_file" not in getattr(engine.api, "__dict__", {})
+                    and hasattr(engine, "_stream_downloaded_file")
+                )
+                if use_stream:
+                    conflict_path = await engine._stream_downloaded_file(
+                        path,
+                        local_target,
+                        expected_sha256,
+                        new_rev,
+                        local_file,
+                        False,
+                        stat_mtime,
+                    )
+                    if conflict_path is False:
+                        raise ValueError(f"Hash mismatch for restored file {path}")
+                else:
+                    content = await engine.api.download_file(path)
+                    from client.pathsafe import sha256_matches
+                    if not sha256_matches(content, expected_sha256):
+                        raise ValueError(f"Hash mismatch for restored file {path}")
+
+                    conflict_path = engine.write_downloaded_file(
+                        path,
+                        local_target,
+                        content,
+                        new_rev,
+                        local_file,
+                        False,
+                        stat_mtime,
+                    )
+                if conflict_path:
+                    click.echo(f"Unsynced local edits backed up to: {conflict_path}")
+
+                click.echo(f"Successfully restored {path} to revision {rev}. Server created new revision {new_rev}.")
         except Exception as e:
+            if is_auth_error(e):
+                raise
             if new_rev is not None:
                 click.echo(f"Restored to revision {new_rev} on server, but local update failed: {e}. Run sync to update.")
             else:
                 click.echo(f"Error restoring file: {e}")
             sys.exit(1)
         finally:
-            if hasattr(engine, "db") and hasattr(engine.db, "close"):
-                try:
-                    engine.db.close()
-                except Exception:
-                    pass
-            await engine.api.close()
+            await _close_engines(engines)
             
     _run_guarded(_restore(engine_match, resolved_path, revision, target_local_path))
 

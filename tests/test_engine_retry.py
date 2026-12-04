@@ -169,7 +169,11 @@ async def test_reconcile_local_conflict_with_directory_or_file_is_retried(make_e
     await engine.reconcile()
 
     assert (root / "good.txt").read_bytes() == PAYLOAD
-    assert engine.db.get_last_server_revision() == STORED_REV
+    if kind == "existing-directory":
+        # Issue #56: permanent local directory collision skips the entry without freezing the cursor
+        assert engine.db.get_last_server_revision() == LATEST_REV
+    else:
+        assert engine.db.get_last_server_revision() == STORED_REV
 
 
 @pytest.mark.asyncio
@@ -288,7 +292,7 @@ async def test_reconcile_up_to_date_and_ignored_entries_advance(make_engine, roo
 
 @pytest.mark.asyncio
 @pytest.mark.parametrize("sha", [None, ""])
-async def test_reconcile_missing_or_empty_sha256_skips_verification(make_engine, root, sha):
+async def test_reconcile_missing_or_empty_sha256_rejects_download(make_engine, root, sha):
     engine = make_engine()
     engine.api.download_file.return_value = b"anything at all"
     entry = _entry("nohash.txt")
@@ -300,8 +304,8 @@ async def test_reconcile_missing_or_empty_sha256_skips_verification(make_engine,
 
     await engine.reconcile()
 
-    assert (root / "nohash.txt").read_bytes() == b"anything at all"
-    assert engine.db.get_last_server_revision() == LATEST_REV
+    assert not (root / "nohash.txt").exists()
+    assert engine.db.get_last_server_revision() == STORED_REV
 
 
 @pytest.mark.asyncio

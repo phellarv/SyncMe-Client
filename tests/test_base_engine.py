@@ -189,3 +189,20 @@ async def test_reconcile_detects_same_mtime_size_change(tmp_path: Path):
     await engine.reconcile()
     api.upload_file.assert_called_once()
     db.close()
+
+
+def test_default_file_mode_does_not_call_os_umask_on_linux(monkeypatch):
+    """Regression #73: _default_file_mode must not mutate process-wide umask on Linux."""
+    import os
+    import sys
+
+    if not sys.platform.startswith("linux"):
+        pytest.skip("Linux /proc/self/status umask check")
+
+    def fail_umask(*args, **kwargs):
+        raise AssertionError("os.umask must not be called")
+
+    monkeypatch.setattr(os, "umask", fail_umask)
+    mode = BaseEngine._default_file_mode()
+    assert 0 <= mode <= 0o666
+

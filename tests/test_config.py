@@ -103,6 +103,21 @@ def test_directory_exceptions_validation_errors(tmp_path, monkeypatch):
         DirectoryConfig(exceptions=[123])
 
 
+def test_conflict_strategy_validation(tmp_path):
+    from pydantic import ValidationError
+    from client.config import DirectoryConfig, FileConfig
+
+    for valid in ("ask", "server", "local", "both"):
+        assert DirectoryConfig(conflict_strategy=valid).conflict_strategy == valid
+        assert FileConfig(local_path=tmp_path / "f.txt", conflict_strategy=valid).conflict_strategy == valid
+
+    for invalid in ("Local", "Server", "Ask", "Both", "sever", ""):
+        with pytest.raises(ValidationError):
+            DirectoryConfig(conflict_strategy=invalid)
+        with pytest.raises(ValidationError):
+            FileConfig(local_path=tmp_path / "f.txt", conflict_strategy=invalid)
+
+
 def test_dead_code_removed():
     from client.config import ClientConfig
     from client.api import APIClient
@@ -198,7 +213,7 @@ def test_get_sync_targets_toml_portable_and_unicode(tmp_path, monkeypatch):
     monkeypatch.setenv("HOME", str(tmp_path))
 
     dir1 = DirectoryConfig(
-        name="📁 Dokuménter",
+        name="dokumenter",
         local_path=tmp_path / "Dokuménter",
         conflict_strategy="ask",
         replace_symlinks=False,
@@ -214,13 +229,54 @@ def test_get_sync_targets_toml_portable_and_unicode(tmp_path, monkeypatch):
     toml_out = get_sync_targets_toml(cfg, portable=True)
     assert 'local_path = "~/Dokuménter"' in toml_out
     assert 'local_path = "~/Bøker/bok.pdf"' in toml_out
-    assert 'name = "📁 Dokuménter"' in toml_out
+    assert 'name = "dokumenter"' in toml_out
 
     # Test roundtrip with tilde expansion
     parsed = tomllib.loads(toml_out)
     reloaded_cfg = ClientConfig(**parsed)
     assert reloaded_cfg.directories[0].local_path == tmp_path / "Dokuménter"
     assert reloaded_cfg.files[0].local_path == tmp_path / "Bøker" / "bok.pdf"
-    assert reloaded_cfg.directories[0].name == "📁 Dokuménter"
+    assert reloaded_cfg.directories[0].name == "dokumenter"
+
+
+def test_files_only_config_does_not_add_default_directory(tmp_path, monkeypatch):
+    config_file = tmp_path / "config.toml"
+    monkeypatch.setenv("SYNCME_CONFIG_PATH", str(config_file))
+    monkeypatch.delenv("SYNCME_SYNC_DIR", raising=False)
+
+    toml_content = f"""[server]
+url = "http://localhost:8000"
+
+[[files]]
+local_path = "{tmp_path / 'bashrc'}"
+workspace = "dotfiles"
+"""
+    config_file.write_text(toml_content)
+
+    config = load_config()
+    assert config.directories == []
+    assert len(config.files) == 1
+    assert config.files[0].workspace == "dotfiles"
+
+
+def test_syncme_sync_dir_env_with_no_directories_raises_config_error(tmp_path, monkeypatch):
+    from client.config import ConfigError
+
+    config_file = tmp_path / "config.toml"
+    monkeypatch.setenv("SYNCME_CONFIG_PATH", str(config_file))
+    monkeypatch.setenv("SYNCME_SYNC_DIR", str(tmp_path / "override"))
+
+    toml_content = f"""[server]
+url = "http://localhost:8000"
+
+[[files]]
+local_path = "{tmp_path / 'bashrc'}"
+workspace = "dotfiles"
+"""
+    config_file.write_text(toml_content)
+
+    with pytest.raises(ConfigError, match="SYNCME_SYNC_DIR"):
+        load_config()
+
 
 

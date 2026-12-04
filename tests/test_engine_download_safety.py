@@ -406,7 +406,7 @@ async def test_initial_sync_poisoned_entry_does_not_stop_later_entries(make_engi
 
 @pytest.mark.asyncio
 @pytest.mark.parametrize("choice", ["server", "both"])
-async def test_initial_sync_conflict_entry_without_sha256_is_handled(make_engine, root, choice):
+async def test_initial_sync_conflict_entry_without_sha256_is_rejected(make_engine, root, choice):
     engine = make_engine(initialized=False)
     f = root / "doc.txt"
     f.write_text("local edit")
@@ -416,10 +416,9 @@ async def test_initial_sync_conflict_entry_without_sha256_is_handled(make_engine
 
     summary = await engine.initial_sync(lambda *a: choice)
 
-    # A missing server hash never equals the local hash, so it is a conflict;
-    # a missing hash skips verification, so the download is written as before.
-    assert summary["conflicts"] == 1 and summary["failed"] == 0
-    assert f.read_bytes() == PAYLOAD
+    # A missing server hash fails verification, leaving the local file untouched while later entries still sync.
+    assert summary["failed"] == 1
+    assert f.read_text() == "local edit"
     assert (root / "z_good.txt").read_bytes() == PAYLOAD
 
 
@@ -478,3 +477,19 @@ async def test_initial_sync_cancellation_is_not_swallowed(make_engine, root):
         await engine.initial_sync()
 
     assert not engine.db.is_initialized()
+
+
+@pytest.mark.asyncio
+async def test_reconcile_existing_directory_skips_download_and_advances_revision(make_engine, root):
+    """Regression #56: local directory colliding with remote file is permanently skipped without downloading."""
+    engine = make_engine()
+    (root / "notes").mkdir()
+    (root / "notes" / "child.txt").write_text("keep")
+    engine.api.get_state.return_value = _state(_entry("notes"))
+
+    await engine.reconcile()
+
+    engine.api.download_file.assert_not_called()
+    assert engine.db.get_last_server_revision() == 5
+    assert (root / "notes" / "child.txt").read_text() == "keep"
+

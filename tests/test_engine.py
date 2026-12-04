@@ -32,8 +32,9 @@ async def test_reconcile_upload_new_local_file(sync_engine, tmp_path):
 
 @pytest.mark.asyncio
 async def test_reconcile_download_new_remote_file(sync_engine, tmp_path):
+    import hashlib
     sync_engine.api.get_state.return_value = {
-        "files": [{"path": "new_remote.txt", "revision": 2, "is_deleted": False}],
+        "files": [{"path": "new_remote.txt", "revision": 2, "is_deleted": False, "sha256": hashlib.sha256(b"remote content").hexdigest()}],
         "last_revision": 2
     }
     sync_engine.api.download_file.return_value = b"remote content"
@@ -58,8 +59,9 @@ async def test_reconcile_conflict(sync_engine, tmp_path):
     sync_engine.db.upsert_file("conflict.txt", "hash", 10, stat.st_mtime - 100, 1, False)
     
     # Remote also has newer revision
+    import hashlib
     sync_engine.api.get_state.return_value = {
-        "files": [{"path": "conflict.txt", "revision": 2, "is_deleted": False}],
+        "files": [{"path": "conflict.txt", "revision": 2, "is_deleted": False, "sha256": hashlib.sha256(b"remote content").hexdigest()}],
         "last_revision": 2
     }
     sync_engine.api.download_file.return_value = b"remote content"
@@ -163,8 +165,9 @@ async def test_reconcile_conflict_spawns_notification_after_download_and_retains
     stat = test_file.stat()
     sync_engine.db.upsert_file("race_test.txt", "old_hash", 10, stat.st_mtime - 100, 1, False)
 
+    import hashlib
     sync_engine.api.get_state.return_value = {
-        "files": [{"path": "race_test.txt", "revision": 2, "is_deleted": False}],
+        "files": [{"path": "race_test.txt", "revision": 2, "is_deleted": False, "sha256": hashlib.sha256(b"downloaded server content").hexdigest()}],
         "last_revision": 2,
     }
     sync_engine.api.download_file.return_value = b"downloaded server content"
@@ -226,8 +229,9 @@ async def test_reconcile_conflict_resolution_callback_holds_lock(sync_engine, tm
     stat = test_file.stat()
     sync_engine.db.upsert_file("lock_test.txt", "old_hash", 10, stat.st_mtime - 100, 1, False)
 
+    import hashlib
     sync_engine.api.get_state.return_value = {
-        "files": [{"path": "lock_test.txt", "revision": 2, "is_deleted": False}],
+        "files": [{"path": "lock_test.txt", "revision": 2, "is_deleted": False, "sha256": hashlib.sha256(b"server content").hexdigest()}],
         "last_revision": 2,
     }
     sync_engine.api.download_file.return_value = b"server content"
@@ -257,4 +261,32 @@ async def test_reconcile_conflict_resolution_callback_holds_lock(sync_engine, tm
     assert lock_held_during_upload is True
     db_file = sync_engine.db.get_file("lock_test.txt")
     assert db_file["server_revision"] == 3
+
+
+@pytest.mark.asyncio
+async def test_reconcile_nfd_filename_not_deleted_or_reuploaded(sync_engine, tmp_path):
+    import unicodedata
+
+    nfd_name = unicodedata.normalize("NFD", "café.txt")
+    nfc_name = unicodedata.normalize("NFC", "café.txt")
+    assert nfd_name != nfc_name
+
+    test_file = tmp_path / nfd_name
+    test_file.write_text("bonjour")
+
+    rev = 1
+    async def fake_upload(path, content, expected_revision=None):
+        nonlocal rev
+        rev += 1
+        return {"revision": rev}
+
+    sync_engine.api.upload_file.side_effect = fake_upload
+    sync_engine.api.delete_file.return_value = {"revision": 99}
+
+    for _ in range(3):
+        await sync_engine.reconcile()
+
+    sync_engine.api.delete_file.assert_not_called()
+    assert sync_engine.api.upload_file.call_count == 1
+    assert sync_engine.db.get_file(nfc_name) is not None
 

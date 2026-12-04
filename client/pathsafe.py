@@ -28,6 +28,6 @@ def safe_join(root: Path, rel: str) -> Path:
 
 
 def sha256_matches(content: bytes, expected: str | None) -> bool:
-    if not expected:
-        return True
+    if not expected or not isinstance(expected, str):
+        return False
     return hashlib.sha256(content).hexdigest() == expected

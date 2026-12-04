@@ -68,3 +68,33 @@ async def test_get_history_404():
     with patch.object(client.client, "get", mock_get):
         with pytest.raises(httpx.HTTPStatusError):
             await client.get_history("test.txt")
+
+
+@pytest.mark.asyncio
+async def test_file_endpoints_url_quote_special_chars(tmp_path):
+    captured = []
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        captured.append((request.method, request.url.raw_path.decode("ascii"), request.url.query.decode("ascii")))
+        if request.method == "GET":
+            return httpx.Response(200, content=b"hello")
+        return httpx.Response(200, json={"revision": 1})
+
+    api = APIClient("http://localhost:8000", "test-token", "client-id")
+    api.client = httpx.AsyncClient(transport=httpx.MockTransport(handler))
+
+    special_path = "sub/a#b?.txt"
+    expected_raw_path = "/api/v1/workspaces/default/files/sub/a%23b%3F.txt"
+
+    await api.upload_file(special_path, b"hello", expected_revision=0)
+    await api.download_file(special_path)
+    await api.download_file_to_path(special_path, tmp_path / "out.txt")
+    await api.delete_file(special_path, expected_revision=1)
+    await api.close()
+
+    assert captured == [
+        ("PUT", expected_raw_path, ""),
+        ("GET", expected_raw_path, ""),
+        ("GET", expected_raw_path, ""),
+        ("DELETE", expected_raw_path, ""),
+    ]

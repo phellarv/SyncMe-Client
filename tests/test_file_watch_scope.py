@@ -61,9 +61,10 @@ async def test_recursive_stays_the_default(tmp_path):
 class RecordingWatcher:
     created = []
 
-    def __init__(self, sync_dir, debounce_seconds=1.0, replace_symlinks=False, recursive=True):
+    def __init__(self, sync_dir, debounce_seconds=1.0, replace_symlinks=False, recursive=True, **kwargs):
         self.sync_dir = sync_dir
         self.recursive = recursive
+        self.kwargs = kwargs
         type(self).created.append(self)
 
     def start(self, loop=None):

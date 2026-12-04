@@ -166,3 +166,35 @@ async def test_initial_sync_ignore_remote(sync_engine_uninit, tmp_path):
     summary = await sync_engine_uninit.initial_sync()
     assert summary["downloaded"] == 0
     sync_engine_uninit.api.download_file.assert_not_called()
+
+
+@pytest.mark.asyncio
+async def test_initial_sync_skips_fifo(sync_engine_uninit, tmp_path):
+    """Regression #57: initial_sync must skip FIFOs instead of hanging in open()."""
+    import asyncio
+    os.mkfifo(tmp_path / "p.pipe")
+    (tmp_path / "ok.txt").write_text("hello")
+    sync_engine_uninit.api.upload_file.return_value = {"revision": 1}
+
+    summary = await asyncio.wait_for(sync_engine_uninit.initial_sync(), timeout=2.0)
+    assert summary["uploaded"] == 1
+    sync_engine_uninit.api.upload_file.assert_called_once_with("ok.txt", b"hello", expected_revision=0)
+
+
+@pytest.mark.asyncio
+async def test_initial_sync_skips_unreadable_file(sync_engine_uninit, tmp_path):
+    """Regression #57: initial_sync must skip unreadable files instead of crashing."""
+    bad = tmp_path / "secret.txt"
+    bad.write_text("cannot read")
+    bad.chmod(0o000)
+    (tmp_path / "ok.txt").write_text("hello")
+    sync_engine_uninit.api.upload_file.return_value = {"revision": 1}
+
+    try:
+        summary = await sync_engine_uninit.initial_sync()
+    finally:
+        bad.chmod(0o600)
+
+    assert summary["uploaded"] == 1
+    sync_engine_uninit.api.upload_file.assert_called_once_with("ok.txt", b"hello", expected_revision=0)
+

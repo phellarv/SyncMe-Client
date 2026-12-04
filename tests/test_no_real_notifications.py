@@ -34,7 +34,8 @@ async def test_a_conflict_in_a_test_spawns_no_process(tmp_path):
     test_file = tmp_path / "conflict.txt"
     test_file.write_text("local content")
     db.upsert_file("conflict.txt", "hash", 10, test_file.stat().st_mtime - 100, 1, False)
-    api.get_state.return_value = {"files": [{"path": "conflict.txt", "revision": 2, "is_deleted": False}], "last_revision": 2}
+    import hashlib
+    api.get_state.return_value = {"files": [{"path": "conflict.txt", "revision": 2, "is_deleted": False, "sha256": hashlib.sha256(b"remote content").hexdigest()}], "last_revision": 2}
     api.download_file.return_value = b"remote content"
 
     with patch("asyncio.create_subprocess_exec", new_callable=AsyncMock) as spawn:

@@ -49,7 +49,9 @@ class FileGroupEngine(BaseEngine):
             
         async with self._lock:
             self.prune_missing_conflicts()
-            remote_state = await self.api.get_state(self.db.get_last_server_revision())
+            has_untracked = any(self.db.get_file(f_conf.remote_path) is None for f_conf in self.files)
+            since_rev = 0 if has_untracked else self.db.get_last_server_revision()
+            remote_state = await self.api.get_state(since_rev)
             latest_rev = remote_state.get('latest_revision', remote_state.get('last_revision', 0))
 
             # An entry whose fetch failed (network or HTTP error, hash mismatch, local I/O error)
@@ -89,7 +91,9 @@ class FileGroupEngine(BaseEngine):
 
     async def _sync_local_changes(self):
         for f_conf in self.files:
-            await self._upload_local_file_if_changed(f_conf.remote_path, f_conf.local_path, f_conf.replace_symlinks)
+            await self._upload_local_file_if_changed(
+                f_conf.remote_path, f_conf.local_path, f_conf.replace_symlinks, log_upload=True
+            )
 
     async def initial_sync(self, conflict_callback=None):
         if conflict_callback is None:
@@ -97,7 +101,14 @@ class FileGroupEngine(BaseEngine):
 
         async with self._lock:
             remote_state = await self.api.get_state(0)
-            remote_files = {f['path']: f for f in remote_state.get('files', []) if not f.get('is_deleted', False)}
+            remote_files = {}
+            for f in remote_state.get('files', []):
+                if not (isinstance(f, dict) and isinstance(f.get('path'), str)):
+                    print(f"[{self.workspace_id}] Warning: skipping malformed server entry: {f!r}", flush=True)
+                    continue
+                if f.get('is_deleted', False):
+                    continue
+                remote_files[f['path']] = f
             latest_rev = remote_state.get('latest_revision', remote_state.get('last_revision', 0))
 
             local_files = {}
@@ -150,10 +161,13 @@ class FileGroupEngine(BaseEngine):
         try:
             # Watch each parent directory once and not recursively: a file such as ~/.bashrc would
             # otherwise put an inotify watch on every directory under ~ and exhaust the watch limit.
+            debounce_seconds = getattr(self.server_config, "debounce_seconds", 1.0) if self.server_config else 1.0
             replace_symlinks_by_parent = {}
+            filenames_by_parent: dict[Path, set[str]] = {}
             for f in self.files:
                 parent = f.local_path.parent
                 replace_symlinks_by_parent[parent] = replace_symlinks_by_parent.get(parent, False) or f.replace_symlinks
+                filenames_by_parent.setdefault(parent, set()).add(f.local_path.name)
             for parent, replace_symlinks in replace_symlinks_by_parent.items():
                 try:
                     parent.mkdir(parents=True, exist_ok=True)
@@ -161,7 +175,14 @@ class FileGroupEngine(BaseEngine):
                     print(f"[{self.workspace_id}] Warning: could not create directory {parent}: {e}", flush=True)
                     continue
                 try:
-                    w = Watcher(parent, self.server_config.debounce_seconds, replace_symlinks, recursive=False)
+                    w = Watcher(
+                        parent,
+                        debounce_seconds,
+                        replace_symlinks,
+                        recursive=False,
+                        use_ignore=False,
+                        watch_filenames=filenames_by_parent[parent],
+                    )
                     w.start()
                     watchers.append(w)
                 except Exception as e:

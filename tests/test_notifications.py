@@ -64,6 +64,7 @@ async def test_notification_meld_action(tmp_path: Path):
         if "notify-send" in cmd_str:
             return CommandResult(0, "meld\n", "")
         if "meld" in cmd_str:
+            server_file.write_text("merged version content")
             return CommandResult(0, "", "")
         return CommandResult(0, "", "")
 
@@ -94,6 +95,39 @@ async def test_notification_meld_action(tmp_path: Path):
 
     # Assert on_resolve was called with rel_path and "meld"
     on_resolve.assert_called_once_with("doc.txt", "meld")
+
+
+@pytest.mark.asyncio
+async def test_notification_meld_closed_without_saving_keeps_conflict(tmp_path: Path):
+    """Regression #50: Closing Meld (exit 0) without modifying server_file does not delete conflict_file."""
+    server_file = tmp_path / "doc.txt"
+    conflict_file = tmp_path / "doc.conflict.12345.txt"
+    server_file.write_text("server version content")
+    conflict_file.write_text("local conflicting content")
+
+    async def mock_runner(*args, **kwargs):
+        cmd = list(args[0]) if len(args) == 1 and isinstance(args[0], (list, tuple)) else list(args)
+        cmd_str = " ".join(str(c) for c in cmd)
+        if "notify-send" in cmd_str:
+            return CommandResult(0, "meld\n", "")
+        if "meld" in cmd_str:
+            return CommandResult(0, "", "")
+        return CommandResult(0, "", "")
+
+    on_resolve = MagicMock()
+
+    await handle_conflict_notification(
+        workspace="test-workspace",
+        rel_path="doc.txt",
+        server_file=server_file,
+        conflict_file=conflict_file,
+        on_resolve=on_resolve,
+        runner=mock_runner,
+    )
+
+    assert conflict_file.exists()
+    assert conflict_file.read_text() == "local conflicting content"
+    on_resolve.assert_not_called()
 
 
 # ---------------------------------------------------------------------------
@@ -191,6 +225,7 @@ async def test_notification_meld_action_retains_conflict_file_if_on_resolve_fail
         if "notify-send" in cmd_str:
             return CommandResult(0, "meld\n", "")
         if "meld" in cmd_str:
+            server_file.write_text("merged content")
             return CommandResult(0, "", "")
         return CommandResult(0, "", "")
 
@@ -494,4 +529,110 @@ async def test_notification_nonblocking_file_io(tmp_path: Path):
     assert conflict_file.unlink in funcs_called
     assert server_file.read_text() == "new"
     assert not conflict_file.exists()
+
+
+@pytest.mark.asyncio
+async def test_notification_notify_send_times_out_and_kills_process(tmp_path: Path):
+    """Regression #42: notify-send must time out instead of blocking forever."""
+    server_file = tmp_path / "timeout.txt"
+    conflict_file = tmp_path / "timeout.conflict.txt"
+    server_file.write_text("server")
+    conflict_file.write_text("local")
+
+    async def hang_forever():
+        await asyncio.sleep(60)
+        return b"", b""
+
+    mock_proc = MagicMock()
+    mock_proc.communicate = AsyncMock(side_effect=hang_forever)
+    mock_proc.kill = MagicMock()
+    mock_proc.wait = AsyncMock(return_value=-9)
+
+    on_resolve = MagicMock()
+
+    with patch("client.notifications.shutil.which", return_value="/usr/bin/notify-send"), \
+         patch("asyncio.create_subprocess_exec", return_value=mock_proc):
+        await asyncio.wait_for(
+            handle_conflict_notification(
+                workspace="ws",
+                rel_path="timeout.txt",
+                server_file=server_file,
+                conflict_file=conflict_file,
+                on_resolve=on_resolve,
+                runner=None,
+                timeout=0.05,
+            ),
+            timeout=1.0,
+        )
+
+    mock_proc.kill.assert_called_once()
+    mock_proc.wait.assert_awaited_once()
+    assert server_file.exists()
+    assert conflict_file.exists()
+    on_resolve.assert_not_called()
+
+
+@pytest.mark.asyncio
+async def test_notification_missing_notify_send_skips_spawn(tmp_path: Path):
+    """Regression #42: missing notify-send returns early without spawning subprocess."""
+    server_file = tmp_path / "headless.txt"
+    conflict_file = tmp_path / "headless.conflict.txt"
+    server_file.write_text("server")
+    conflict_file.write_text("local")
+
+    with patch("client.notifications.shutil.which", return_value=None), \
+         patch("asyncio.create_subprocess_exec", new_callable=AsyncMock) as spawn:
+        await handle_conflict_notification(
+            workspace="ws",
+            rel_path="headless.txt",
+            server_file=server_file,
+            conflict_file=conflict_file,
+            runner=None,
+        )
+
+    spawn.assert_not_called()
+    assert server_file.exists()
+    assert conflict_file.exists()
+
+
+@pytest.mark.asyncio
+async def test_notification_cancellation_awaits_proc_wait(tmp_path: Path):
+    """Regression #42: cancelling notify-send kills and awaits proc.wait()."""
+    server_file = tmp_path / "cancel_wait.txt"
+    conflict_file = tmp_path / "cancel_wait.conflict.txt"
+    server_file.write_text("server")
+    conflict_file.write_text("local")
+
+    mock_proc = MagicMock()
+    mock_proc.communicate = AsyncMock(side_effect=asyncio.CancelledError)
+    mock_proc.kill = MagicMock()
+    mock_proc.wait = AsyncMock(return_value=-9)
+
+    with patch("client.notifications.shutil.which", return_value="/usr/bin/notify-send"), \
+         patch("asyncio.create_subprocess_exec", return_value=mock_proc):
+        with pytest.raises(asyncio.CancelledError):
+            await handle_conflict_notification(
+                workspace="ws",
+                rel_path="cancel_wait.txt",
+                server_file=server_file,
+                conflict_file=conflict_file,
+                runner=None,
+            )
+
+    mock_proc.kill.assert_called_once()
+    mock_proc.wait.assert_awaited_once()
+
+
+@pytest.mark.asyncio
+async def test_run_command_handles_oserror_cleanly():
+    """Regression #42: _run_command catches OSError/FileNotFoundError instead of raising."""
+    from client.notifications import _run_command
+
+    with patch("client.notifications.shutil.which", return_value="/usr/bin/notify-send"), \
+         patch("asyncio.create_subprocess_exec", side_effect=FileNotFoundError("not found")):
+        returncode, stdout = await _run_command(["notify-send", "hi"], runner=None, capture_stdout=True)
+
+    assert returncode == 1
+    assert stdout == ""
+
 

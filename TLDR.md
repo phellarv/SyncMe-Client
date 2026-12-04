@@ -71,13 +71,13 @@ workspace = "dotfiles"
 remote_path = ".bashrc"
 ```
 
-> **Keys and URLs:** Each client needs its own key, created on the server with `docker compose run --rm keys add <name>`. There is no default key, `default_token` is rejected, and a key with spaces, line breaks or other non-printable characters is rejected too (it is never trimmed). The example above ships with an empty `api_key` on purpose: copied verbatim, the client refuses to start until you paste your key. The server URL must be `https://`, except for `localhost`, `127.0.0.1` and `::1`, and must not contain a user name or password. `init`, `run` and `sync` refuse to start otherwise. The `SYNCME_API_KEY` environment variable still overrides `api_key` on the client.
+> **Keys and URLs:** Each client needs its own key, created on the server with `docker compose run --rm keys add <name>`. There is no default key, `default_token` is rejected, and a key with spaces, line breaks or other non-printable characters is rejected too (it is never trimmed). The example above ships with an empty `api_key` on purpose: copied verbatim, the client refuses to start until you paste your key. The server URL must be `https://`, except for `localhost`, `127.0.0.1` and `::1`, and must not contain a user name or password. `init`, `run`, `sync`, `history` and `restore` refuse to start otherwise. The `SYNCME_API_KEY` environment variable still overrides `api_key` on the client.
 >
 > **Upgrading:** after the server is updated, every client needs its own key before it can sync: create it on the server, set `api_key` (and an `https://` `url`), run `syncme-client sync` once, then restart the systemd user service.
 
-> **Note:** The configuration file is automatically generated with defaults (mode `0600`, empty `api_key`) on first run if it does not exist. You can also override the configuration path using the `SYNCME_CONFIG_PATH` environment variable.
+> **Note:** `syncme-client init` writes the configuration file with defaults (mode `0600`, empty `api_key`) if it does not exist. Other commands do not create it: without a file they run on the defaults and stop because there is no key. You can also override the configuration path using the `SYNCME_CONFIG_PATH` environment variable.
 
-> **File Groups (`[[files]]`):** Managed by `FileGroupEngine`. State databases are stored centrally at `~/.local/share/SyncMe/state/<workspace>.db` rather than creating `.syncme/` folders in individual parent directories.
+> **File Groups (`[[files]]`):** Managed by `FileGroupEngine`. State databases are stored centrally at `~/.local/share/SyncMe/state/<workspace>.db` rather than in `.syncme/` folders in the individual parent directories. Archive copies still go to `.syncme/archive/` next to the file.
 
 ---
 
@@ -161,7 +161,7 @@ loginctl enable-linger $USER
 
 ## 5. Local Archive Commands
 
-Files overwritten or deleted during remote synchronization are safely preserved in `.syncme/archive/`.
+The client copies a file to `.syncme/archive/` before it removes or replaces it in three cases: `init` resolves a conflict with "server wins", another client deleted a file that was unchanged here, or a newer conflict replaces a pending `.conflict` file. A normal download that replaces a file archives nothing, and a locally changed file becomes a `.conflict` file instead.
 
 ```bash
 # List archives across all directories
@@ -192,7 +192,7 @@ build/
 *.log
 ```
 
-Default rules automatically ignore `.syncme/`, `.git/`, `.smignore`, and `*.conflict.*`.
+Default rules automatically ignore `.syncme/`, `.git/`, `.smignore`, `*.conflict.*`, `.syncme-tmp-*` and `.syncme-upload-*`.
 
 ---
 
@@ -224,8 +224,9 @@ syncme-client conflicts count
 
 # Waybar / status bar JSON output
 syncme-client conflicts count --format waybar
-# Outputs: {"text": "⚠️ 2", "tooltip": "2 conflicts pending", "class": "warning"}
-# When clear: {"text": "✔", "tooltip": "All synced", "class": "synced"}
+# Outputs: {"text": "\u26a0\ufe0f 2", "tooltip": "2 conflicts pending", "class": "warning"}
+# When clear: {"text": "\u2714", "tooltip": "All synced", "class": "synced"}
+# (JSON escapes; Waybar shows them as ⚠️ 2 and ✔)
 
 # Full JSON output
 syncme-client conflicts count --format json
@@ -241,6 +242,8 @@ syncme-client conflicts resolve
 Displays a colorized unified diff directly in the terminal window (with a 1MB file limit, binary detection, ANSI escape sanitization, and capped at 60 lines), followed by action options:
 - `[s]erver`: Server version wins. Discards the local `.conflict` copy and marks the record resolved.
 - `[l]ocal`: Local conflict version wins. Overwrites the file with the conflict copy, uploads it to the server, removes the `.conflict` file, and marks the conflict resolved.
+- `[m]eld`: Open both versions in Meld. When Meld exits with status 0, the merged file is uploaded, the `.conflict` copy is removed and the conflict is marked resolved.
+- `[d]ismiss`: Mark the conflict handled and leave both files as they are.
 - `[n]ext`: Skip to the next conflict without resolving.
 - `[q]uit`: Exit the resolution wizard immediately.
 

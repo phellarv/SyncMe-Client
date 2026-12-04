@@ -72,8 +72,9 @@ async def test_replace_symlinks_false_preserves_local_on_download(tmp_path):
     db_mock = MagicMock()
     api_mock = AsyncMock()
     
+    import hashlib
     api_mock.get_state.return_value = {
-        'files': [{'path': 'link.txt', 'revision': 2, 'is_deleted': False}],
+        'files': [{'path': 'link.txt', 'revision': 2, 'is_deleted': False, 'sha256': hashlib.sha256(b"remote content").hexdigest()}],
         'last_revision': 2
     }
     api_mock.download_file.return_value = b"remote content"
@@ -102,8 +103,9 @@ async def test_replace_symlinks_true_replaces_local(tmp_path):
     db_mock = MagicMock()
     api_mock = AsyncMock()
     
+    import hashlib
     api_mock.get_state.return_value = {
-        'files': [{'path': 'link.txt', 'revision': 2, 'is_deleted': False}],
+        'files': [{'path': 'link.txt', 'revision': 2, 'is_deleted': False, 'sha256': hashlib.sha256(b"remote content").hexdigest()}],
         'last_revision': 2
     }
     api_mock.download_file.return_value = b"remote content"
@@ -130,3 +132,28 @@ async def test_replace_symlinks_true_replaces_local(tmp_path):
 def test_config_parsing():
     conf = DirectoryConfig(replace_symlinks=True)
     assert conf.replace_symlinks is True
+
+
+@pytest.mark.asyncio
+async def test_broken_symlink_replacing_tracked_file_does_not_delete_remote(tmp_path):
+    from client.db import LocalDB
+
+    db = LocalDB(tmp_path / ".syncme" / "local_state.db")
+    db.set_initialized(True)
+    db.set_last_server_revision(1)
+    db.upsert_file("tracked.txt", "abc123", 5, 1000.0, 1, False)
+
+    api = AsyncMock()
+    api.get_state.return_value = {"files": [], "last_revision": 1}
+
+    # Replace tracked file with a broken symlink
+    link = tmp_path / "tracked.txt"
+    link.symlink_to("missing_target.txt")
+    assert link.is_symlink()
+    assert not link.exists()
+
+    engine = SyncEngine(tmp_path, db, api, replace_symlinks=False)
+    await engine.reconcile()
+
+    api.delete_file.assert_not_called()
+    db.close()

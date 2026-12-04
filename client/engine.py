@@ -50,6 +50,27 @@ class SyncEngine(BaseEngine):
     def archive_local_file(self, full_path: Path, rel_path: str):
         archive_file(self.sync_dir, rel_path)
 
+    def _scan_local_tree(self) -> tuple[list[tuple[str, Path]], set[str]]:
+        import unicodedata
+        local_entries: list[tuple[str, Path]] = []
+        seen_paths: set[str] = set()
+        for root, dirs, files in os.walk(self.sync_dir):
+            dirs[:] = [
+                d for d in dirs
+                if d != ".syncme"
+                and not self.is_ignored(
+                    unicodedata.normalize("NFC", str((Path(root) / d).relative_to(self.sync_dir)).replace(os.sep, "/")) + "/"
+                )
+            ]
+            for file in files:
+                full_path = Path(root) / file
+                rel_path = unicodedata.normalize("NFC", str(full_path.relative_to(self.sync_dir)).replace(os.sep, "/"))
+                if self.is_ignored(rel_path):
+                    continue
+                seen_paths.add(rel_path)
+                local_entries.append((rel_path, full_path))
+        return local_entries, seen_paths
+
     async def reconcile(self):
         if not self.db.is_initialized():
             raise RuntimeError("SyncMe is not initialized. Please run 'syncme-client init' first.")
@@ -98,17 +119,23 @@ class SyncEngine(BaseEngine):
 
             self.finalize_server_revision(latest_rev, retryable_skips)
 
-            # 2.5 Process local deletions
+            # 2.5 Walk local tree first (NFC-normalized) and process local deletions
+            local_entries = []
+            seen_paths = set()
             if not self.sync_dir.is_dir():
                 print(f"[{self.sync_dir.name}] Warning: sync directory does not exist or is not a directory, skipping local deletion scan", flush=True)
             else:
+                local_entries, seen_paths = await asyncio.to_thread(self._scan_local_tree)
+
                 active_files = [
                     f for f in self.db.get_all_files()
                     if not f['is_deleted'] and not self.is_ignored(f['path'])
                 ]
                 missing_files = [
                     f for f in active_files
-                    if not (self.sync_dir / f['path']).exists()
+                    if f['path'] not in seen_paths
+                    and not (self.sync_dir / f['path']).exists()
+                    and not (self.sync_dir / f['path']).is_symlink()
                 ]
                 total_active = len(active_files)
                 missing_count = len(missing_files)
@@ -125,16 +152,8 @@ class SyncEngine(BaseEngine):
                         await self._delete_remote_file(rel_path, local_file['server_revision'])
 
             # 3. Process local changes
-            import unicodedata
-            for root, dirs, files in os.walk(self.sync_dir):
-                dirs[:] = [d for d in dirs if d != ".syncme" and not self.is_ignored(unicodedata.normalize("NFC", str((Path(root) / d).relative_to(self.sync_dir)).replace(os.sep, "/")) + "/")]
-                    
-                for file in files:
-                    full_path = Path(root) / file
-                    rel_path = unicodedata.normalize("NFC", str(full_path.relative_to(self.sync_dir)).replace(os.sep, "/"))
-                    if self.is_ignored(rel_path):
-                        continue
-                    await self._upload_local_file_if_changed(rel_path, full_path, self.replace_symlinks, log_upload=True)
+            for rel_path, full_path in local_entries:
+                await self._upload_local_file_if_changed(rel_path, full_path, self.replace_symlinks, log_upload=True)
 
     async def initial_sync(self, conflict_callback=None):
         if conflict_callback is None:
@@ -172,16 +191,19 @@ class SyncEngine(BaseEngine):
                                 continue
                             if not full_path.is_file():
                                 continue
+                        elif not full_path.is_file():
+                            continue
                         
                         try:
                             stat = full_path.stat()
+                            sha256 = get_file_sha256(full_path)
                         except (FileNotFoundError, OSError):
                             continue
                             
                         local_files[rel_path] = {
                             "path": full_path,
                             "stat": stat,
-                            "sha256": get_file_sha256(full_path)
+                            "sha256": sha256
                         }
 
             summary = {"uploaded": 0, "downloaded": 0, "conflicts": 0, "unchanged": 0, "failed": 0}
@@ -213,7 +235,11 @@ class SyncEngine(BaseEngine):
             return summary
 
     async def _watch_loop(self):
-        self.watcher.start()
+        try:
+            self.watcher.start()
+        except OSError as e:
+            print(f"[{self.sync_dir.name}] Warning: failed to start watcher: {e}", flush=True)
+            return
         try:
             async for batch in self.watcher.get_batches():
                 print(f"[{self.sync_dir.name}] Local changes detected ({len(batch)} items) - reconciling...", flush=True)

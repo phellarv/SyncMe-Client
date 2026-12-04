@@ -201,7 +201,9 @@ class TestLocalDBConflictQueue:
 
         assert cid1 == cid2
         assert db.count_pending_conflicts("ws1") == 1
-        assert c_old.exists() and c_old.read_text() == "first conflict data"
+        assert not c_old.exists()
+        archived = list((tmp_path / ".syncme" / "archive").glob("c_old_*"))
+        assert len(archived) == 1 and archived[0].read_text() == "first conflict data"
 
         record = db.get_conflict(cid1)
         assert record["conflict_file"] == str(c_new)
@@ -363,6 +365,28 @@ class TestConflictResolver:
         assert not rec.get("resolved")
         db.close()
 
+    @pytest.mark.asyncio
+    async def test_resolve_conflict_meld_closed_without_saving_keeps_conflict(self, setup_env):
+        """Regression #50: Closing Meld (exit 0) without modifying server_file leaves conflict pending."""
+        env = setup_env
+        resolver = env["resolver"]
+        cid = env["conflict_id"]
+        server_file = env["server_file"]
+        conflict_file = env["conflict_file"]
+        api = env["api"]
+        db = env["db"]
+
+        resolver.runner = lambda cmd: 0
+        result = await resolver.resolve_conflict(cid, "meld")
+
+        assert result is False
+        assert server_file.exists()
+        assert conflict_file.exists()
+        api.upload_file.assert_not_called()
+        rec = db.get_conflict(cid)
+        assert not rec.get("resolved")
+        db.close()
+
 
 # ===========================================================================
 # 3. CLI Command Tests (client/cli.py)
@@ -462,7 +486,8 @@ class TestCLIConflicts:
     def test_cli_conflicts_resolve_interactive_local(self):
         """Criterion: 'syncme-client conflicts resolve' prompts for resolution; 'l' triggers local resolution."""
         runner = CliRunner()
-        with patch("client.cli.get_local_dbs") as mock_get_dbs, \
+        with patch("client.cli._require_server_config"), \
+             patch("client.cli.get_local_dbs") as mock_get_dbs, \
              patch("client.cli.get_conflict_resolver") as mock_get_resolver, \
              patch("client.cli.format_inline_diff", return_value="mock diff"):
             mock_db = MagicMock()
@@ -485,7 +510,8 @@ class TestCLIConflicts:
     def test_cli_conflicts_resolve_interactive_server(self):
         """Criterion: 'syncme-client conflicts resolve' prompts for resolution; 's' triggers server resolution."""
         runner = CliRunner()
-        with patch("client.cli.get_local_dbs") as mock_get_dbs, \
+        with patch("client.cli._require_server_config"), \
+             patch("client.cli.get_local_dbs") as mock_get_dbs, \
              patch("client.cli.get_conflict_resolver") as mock_get_resolver, \
              patch("client.cli.format_inline_diff", return_value="mock diff"):
             mock_db = MagicMock()
@@ -507,7 +533,8 @@ class TestCLIConflicts:
     def test_cli_conflicts_resolve_interactive_quit(self):
         """Criterion: 'syncme-client conflicts resolve' aborts prompt cleanly when user chooses 'q'."""
         runner = CliRunner()
-        with patch("client.cli.get_local_dbs") as mock_get_dbs, \
+        with patch("client.cli._require_server_config"), \
+             patch("client.cli.get_local_dbs") as mock_get_dbs, \
              patch("client.cli.get_conflict_resolver") as mock_get_resolver, \
              patch("client.cli.format_inline_diff", return_value="mock diff"):
             mock_db = MagicMock()
@@ -527,7 +554,8 @@ class TestCLIConflicts:
     def test_cli_conflicts_resolve_multiple_sequence(self):
         """Criterion: Resolving multiple conflicts in the same workspace in sequence works without error (API client stays open)."""
         runner = CliRunner()
-        with patch("client.cli.get_local_dbs") as mock_get_dbs, \
+        with patch("client.cli._require_server_config"), \
+             patch("client.cli.get_local_dbs") as mock_get_dbs, \
              patch("client.cli.get_conflict_resolver") as mock_get_resolver, \
              patch("client.cli.format_inline_diff", return_value="mock diff"):
             mock_db = MagicMock()
@@ -635,7 +663,8 @@ def test_cli_conflicts_commands_close_db_connections():
         mock_db.close.assert_called_once()
 
     # 3. conflicts resolve (empty pending)
-    with patch("client.cli.get_local_dbs") as mock_get_dbs, \
+    with patch("client.cli._require_server_config"), \
+         patch("client.cli.get_local_dbs") as mock_get_dbs, \
          patch("client.cli.get_conflict_resolver") as mock_resolver:
         mock_db = MagicMock()
         mock_db.get_pending_conflicts.return_value = []
@@ -669,7 +698,8 @@ def test_cli_conflicts_commands_close_db_on_error():
         mock_db.close.assert_called_once()
 
     # 3. conflicts resolve raises exception
-    with patch("client.cli.get_local_dbs") as mock_get_dbs, \
+    with patch("client.cli._require_server_config"), \
+         patch("client.cli.get_local_dbs") as mock_get_dbs, \
          patch("client.cli.get_conflict_resolver") as mock_resolver:
         mock_db = MagicMock()
         mock_resolver.side_effect = RuntimeError("resolver error")
@@ -714,7 +744,8 @@ async def test_resolve_conflict_local_passes_expected_revision_and_preserves_on_
 
 def test_cli_conflicts_resolve_meld_and_dismiss():
     runner = CliRunner()
-    with patch("client.cli.get_local_dbs") as mock_get_dbs, \
+    with patch("client.cli._require_server_config"), \
+         patch("client.cli.get_local_dbs") as mock_get_dbs, \
          patch("client.cli.get_conflict_resolver") as mock_get_resolver, \
          patch("client.cli.format_inline_diff", return_value="mock diff"):
         mock_db = MagicMock()

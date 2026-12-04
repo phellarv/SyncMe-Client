@@ -45,5 +45,5 @@ def test_sha256_matches():
     data = b"hello"
     assert sha256_matches(data, hashlib.sha256(data).hexdigest())
     assert not sha256_matches(data, "0" * 64)
-    assert sha256_matches(data, None)
-    assert sha256_matches(data, "")
+    assert not sha256_matches(data, None)
+    assert not sha256_matches(data, "")

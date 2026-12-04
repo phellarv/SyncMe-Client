@@ -185,13 +185,12 @@ async def test_watch_loop_does_not_swallow_cancellation(rig):
     await rig.watch([rig.batch], expect=asyncio.CancelledError)
 
 
-# --- run(): the first reconcile stays fail-fast -------------------------------------------------
+# --- run(): auth errors stay fail-fast, transient boot errors do not crash-loop ----------------
 
 
 @pytest.mark.asyncio
-@pytest.mark.parametrize("status", [401, 403, 503])
-async def test_run_does_not_start_the_loops_when_the_first_reconcile_fails(rig, status):
-    rig.engine.reconcile.side_effect = http_error(status)
+async def test_run_does_not_start_the_loops_when_the_first_reconcile_fails_auth(rig):
+    rig.engine.reconcile.side_effect = http_error(401)
     rig.engine._watch_loop = AsyncMock()
     rig.engine._sse_loop = AsyncMock()
     rig.engine._poll_loop = AsyncMock()
@@ -204,6 +203,52 @@ async def test_run_does_not_start_the_loops_when_the_first_reconcile_fails(rig, 
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize("err", [http_error(403), http_error(503), httpx.ConnectError("boot offline")])
+async def test_run_survives_transient_initial_reconcile_failure_without_crash_loop(rig, err, capsys):
+    """Regression #73: transient boot-time outage must not crash-loop run()."""
+    rig.engine.reconcile.side_effect = err
+    rig.engine._watch_loop = AsyncMock()
+    rig.engine._sse_loop = AsyncMock()
+    rig.engine._poll_loop = AsyncMock()
+    await rig.engine.run()
+    assert rig.engine.reconcile.await_count == 1
+    rig.engine._watch_loop.assert_awaited_once()
+    rig.engine._sse_loop.assert_awaited_once()
+    rig.engine._poll_loop.assert_awaited_once()
+    assert "Reconcile failed" in capsys.readouterr().out
+
+
+@pytest.mark.asyncio
+async def test_run_does_not_duplicate_reconcile_on_initial_sse_connected(rig):
+    """Regression #73: successful startup reconcile skips the immediate synthetic SSE connected reconcile."""
+    connects = 0
+
+    def listen_events():
+        nonlocal connects
+        connects += 1
+        if connects == 1:
+            async def s1():
+                yield {"event": "connected"}
+                yield {"event": "file_updated", "path": "a.txt"}
+            return s1()
+        if connects == 2:
+            async def s2():
+                yield {"event": "connected"}
+            return s2()
+        raise Stop()
+
+    rig.engine.api.listen_events = listen_events
+    rig.engine._watch_loop = AsyncMock()
+    rig.engine._poll_loop = AsyncMock()
+
+    with pytest.raises(Stop):
+        await asyncio.wait_for(rig.engine.run(), 5)
+
+    # 1 (initial run) + 0 (first connected skipped) + 1 (file_updated) + 1 (reconnect connected) = 3
+    assert rig.engine.reconcile.await_count == 3
+
+
+@pytest.mark.asyncio
 async def test_run_starts_all_three_loops_after_a_successful_first_reconcile(rig):
     rig.engine._watch_loop = AsyncMock()
     rig.engine._sse_loop = AsyncMock()
@@ -213,3 +258,16 @@ async def test_run_starts_all_three_loops_after_a_successful_first_reconcile(rig
     rig.engine._watch_loop.assert_awaited_once()
     rig.engine._sse_loop.assert_awaited_once()
     rig.engine._poll_loop.assert_awaited_once()
+
+
+@pytest.mark.asyncio
+async def test_sync_engine_watch_loop_missing_dir_does_not_crash(tmp_path, capsys):
+    missing_dir = tmp_path / "does_not_exist"
+    db = LocalDB(tmp_path / "state.db")
+    api = AsyncMock()
+    engine = SyncEngine(missing_dir, db, api)
+
+    await asyncio.wait_for(engine._watch_loop(), 5)
+    out = capsys.readouterr().out
+    assert "Warning:" in out
+    assert "watcher" in out.lower()

@@ -17,6 +17,26 @@ from client.notifications import handle_conflict_notification
 from client.pathsafe import sha256_matches
 
 
+_CACHED_UMASK: int | None = None
+
+
+def _get_process_umask() -> int:
+    """Read the process umask without mutating global state when /proc/self/status is available."""
+    global _CACHED_UMASK
+    try:
+        with open("/proc/self/status", "r", encoding="ascii", errors="ignore") as f:
+            for line in f:
+                if line.startswith("Umask:"):
+                    return int(line.split(":", 1)[1].strip(), 8)
+    except (OSError, ValueError):
+        pass
+    if _CACHED_UMASK is None:
+        u = os.umask(0o022)
+        os.umask(u)
+        _CACHED_UMASK = u
+    return _CACHED_UMASK
+
+
 def get_file_sha256(path: Path) -> str:
     """Calculate SHA256 hex digest of a local file."""
     h = hashlib.sha256()
@@ -56,6 +76,7 @@ class BaseEngine(abc.ABC):
         self.sse_max_delay = 60.0
         self.sse_healthy_seconds = 30.0   # stream open at least this long resets backoff
         self.sse_clock = time.monotonic   # injectable for tests
+        self._skip_next_connected_reconcile = False
 
     @property
     def log_label(self) -> str:
@@ -87,9 +108,7 @@ class BaseEngine(abc.ABC):
 
     @staticmethod
     def _default_file_mode() -> int:
-        umask = os.umask(0o022)
-        os.umask(umask)
-        return 0o666 & ~umask
+        return 0o666 & ~_get_process_umask()
 
     @staticmethod
     def _atomic_write_bytes(full_path: Path, content: bytes) -> None:
@@ -177,7 +196,11 @@ class BaseEngine(abc.ABC):
         import inspect
         import shutil
 
-        cid = self.db.record_conflict(self.workspace_id, rel_path, str(server_file), str(conflict_file))
+        archive_root = getattr(self, "sync_dir", None)
+        if archive_root is not None:
+            cid = self.db.record_conflict(self.workspace_id, rel_path, str(server_file), str(conflict_file), archive_root=archive_root)
+        else:
+            cid = self.db.record_conflict(self.workspace_id, rel_path, str(server_file), str(conflict_file))
         resolved_path = server_file
 
         async def _on_conflict_resolved(r_path, action, target_path=resolved_path, c_file=conflict_file, conflict_id=cid):
@@ -253,7 +276,8 @@ class BaseEngine(abc.ABC):
                 try:
                     cur_stat = full_path.stat()
                     mtime_changed = stat_mtime is not None and cur_stat.st_mtime > stat_mtime
-                    hash_changed = local_file and get_file_sha256(full_path) != local_file['sha256']
+                    expected_local_sha = local_file.get('sha256') if isinstance(local_file, dict) else None
+                    hash_changed = bool(expected_local_sha and get_file_sha256(full_path) != expected_local_sha)
                     if stat_mtime is None or mtime_changed or hash_changed:
                         is_conflict = True
                 except (FileNotFoundError, OSError):
@@ -327,6 +351,9 @@ class BaseEngine(abc.ABC):
         """Stream a large download to a temporary file, verify sha256, and atomically move into place.
         Returns conflict_path (Path | None) on success, or False on hash mismatch.
         """
+        if not expected_sha256:
+            print(f"[{self.log_label}] Warning: hash mismatch for {path}, not written", flush=True)
+            return False
         full_path.parent.mkdir(parents=True, exist_ok=True)
         old_mode = None
         if full_path.exists() and not full_path.is_symlink():
@@ -336,7 +363,9 @@ class BaseEngine(abc.ABC):
             except OSError:
                 pass
 
-        tmp_file = full_path.with_name(f".syncme-tmp-{full_path.name}-{time.time_ns()}")
+        import tempfile
+        with tempfile.NamedTemporaryFile(dir=full_path.parent, prefix=".syncme-tmp-", delete=False) as tf:
+            tmp_file = Path(tf.name)
         try:
             try:
                 await self.api.download_file_to_path(path, tmp_file, expected_sha256=expected_sha256)
@@ -375,6 +404,10 @@ class BaseEngine(abc.ABC):
 
         if is_deleted:
             self.apply_server_deletion(path, full_path, remote_rev, local_file)
+            return False
+
+        if full_path.is_dir() and not full_path.is_symlink():
+            print(f"[{self.log_label}] Warning: skipping {path!r}: a local directory exists at this path", flush=True)
             return False
 
         stat_mtime = None
@@ -508,8 +541,8 @@ class BaseEngine(abc.ABC):
                 sha = hashlib.sha256(payload).hexdigest()
                 rec_size = len(payload)
             else:
-                sha = get_file_sha256(full_path)
                 try:
+                    sha = await asyncio.to_thread(get_file_sha256, full_path)
                     post_stat = full_path.stat()
                 except OSError:
                     return
@@ -589,7 +622,9 @@ class BaseEngine(abc.ABC):
                 except OSError:
                     pass
             target_mode = old_mode if old_mode is not None else self._default_file_mode()
-            tmp_file = full_path.with_name(f".syncme-tmp-{full_path.name}-{time.time_ns()}")
+            import tempfile
+            with tempfile.NamedTemporaryFile(dir=full_path.parent, prefix=".syncme-tmp-", delete=False) as tf:
+                tmp_file = Path(tf.name)
             try:
                 try:
                     await self.api.download_file_to_path(rel_path, tmp_file, expected_sha256=expected_sha)
@@ -743,7 +778,11 @@ class BaseEngine(abc.ABC):
                             stat = full_path.stat()
                             sha = get_file_sha256(full_path)
                             self.db.upsert_file(rel_path, sha, stat.st_size, stat.st_mtime, remote_rev, False)
-                            self.db.record_conflict(self.workspace_id, rel_path, str(full_path), str(conflict_path))
+                            archive_root = getattr(self, "sync_dir", None)
+                            if archive_root is not None:
+                                self.db.record_conflict(self.workspace_id, rel_path, str(full_path), str(conflict_path), archive_root=archive_root)
+                            else:
+                                self.db.record_conflict(self.workspace_id, rel_path, str(full_path), str(conflict_path))
                         except (httpx.TimeoutException, getattr(httpx, "TransportError", Exception), getattr(httpx, "NetworkError", Exception), httpx.HTTPStatusError, ConnectionError) as e:
                             if is_auth_error(e):
                                 raise
@@ -816,15 +855,17 @@ class BaseEngine(abc.ABC):
                 raise
             print(f"[{self.log_label}] Warning: deleting {rel_path} on the server failed: {e}", flush=True)
 
-    async def _reconcile_safely(self) -> None:
-        """Execute reconcile catching non-auth exceptions."""
+    async def _reconcile_safely(self) -> bool:
+        """Execute reconcile catching non-auth exceptions. Returns True on success."""
         label = self.log_label
         try:
             await self.reconcile()
+            return True
         except Exception as e:
             if is_auth_error(e):
                 raise
             print(f"[{label}] Reconcile failed: {type(e).__name__}: {e}", flush=True)
+            return False
 
     async def _sse_loop(self) -> None:
         """Long-running SSE event listener with exponential backoff on reconnect."""
@@ -834,12 +875,15 @@ class BaseEngine(abc.ABC):
             opened_at = None
             failure = None
             try:
-                async for _event in self.api.listen_events():
+                async for event in self.api.listen_events():
                     # The first item is the synthetic "connected" event: the stream is open.
                     # Reconcile on it (and on every real event), so nothing that happened
                     # while we were disconnected is lost.
                     if opened_at is None:
                         opened_at = self.sse_clock()
+                        if self._skip_next_connected_reconcile and isinstance(event, dict) and event.get("event") == "connected":
+                            self._skip_next_connected_reconcile = False
+                            continue
                     await self._reconcile_safely()
             except Exception as e:
                 if is_auth_error(e):
@@ -851,6 +895,7 @@ class BaseEngine(abc.ABC):
             if opened_at is not None and self.sse_clock() - opened_at >= self.sse_healthy_seconds:
                 delay = self.sse_initial_delay
             if failure is not None:
+                self._skip_next_connected_reconcile = False
                 print(f"[{label}] Event stream interrupted ({describe_stream_error(failure)}); reconnecting in {delay:.0f}s", flush=True)
             await asyncio.sleep(delay)
             delay = min(delay * 2, self.sse_max_delay)
@@ -883,7 +928,8 @@ class BaseEngine(abc.ABC):
 
     async def run(self) -> None:
         """Run initial reconcile followed by concurrent watch, SSE, and poll loops."""
-        await self.reconcile()
+        if await self._reconcile_safely():
+            self._skip_next_connected_reconcile = True
         await asyncio.gather(
             self._watch_loop(),
             self._sse_loop(),

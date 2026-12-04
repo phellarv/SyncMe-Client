@@ -175,7 +175,7 @@ async def test_reconcile_one_bad_fetch_does_not_stop_the_other_files(make_engine
 
 @pytest.mark.asyncio
 @pytest.mark.parametrize("sha", [None, ""])
-async def test_reconcile_missing_or_empty_sha256_skips_verification(make_engine, sha):
+async def test_reconcile_missing_or_empty_sha256_rejects_download(make_engine, sha):
     engine = make_engine()
     entry = _entry("doc.txt")
     if sha is None:
@@ -186,8 +186,8 @@ async def test_reconcile_missing_or_empty_sha256_skips_verification(make_engine,
 
     await engine.reconcile()
 
-    assert (engine.root / "doc.txt").read_bytes() == PAYLOAD
-    assert engine.db.get_last_server_revision() == 5
+    assert not (engine.root / "doc.txt").exists()
+    assert engine.db.get_last_server_revision() == 0
 
 
 @pytest.mark.asyncio
@@ -627,5 +627,6 @@ async def test_reconcile_oserror_on_one_file_does_not_abort_later_files(make_eng
     await engine.reconcile()
 
     assert (engine.root / "b.txt").read_bytes() == PAYLOAD
-    assert engine.db.get_last_server_revision() == 0
+    # Issue #56: permanent local directory collision skips a.txt without freezing the cursor
+    assert engine.db.get_last_server_revision() == 5
 

@@ -5,7 +5,23 @@ import inspect
 import shutil
 import os
 import hashlib
+import unicodedata
 from pathlib import Path
+
+_TERMINAL_UNSAFE_CATEGORIES = frozenset({"Cc", "Cf", "Zl", "Zp"})
+
+
+def sanitize_terminal_text(text: str, *, preserve_tab: bool = False) -> str:
+    """Replace control, format (bidi overrides), and line/paragraph separator characters with '?'."""
+    out = []
+    for ch in text:
+        if preserve_tab and ch == "\t":
+            out.append(ch)
+        elif unicodedata.category(ch) in _TERMINAL_UNSAFE_CATEGORIES:
+            out.append("?")
+        else:
+            out.append(ch)
+    return "".join(out)
 
 class ConflictResolver:
     def __init__(self, db, api=None, runner=None):
@@ -82,7 +98,12 @@ class ConflictResolver:
             return True
 
         elif action == 'meld':
-            meld_cmd = ['meld', server_file, conflict_file]
+            try:
+                before_hash = self._compute_sha256(server_file)
+            except OSError:
+                return False
+
+            meld_cmd = ['meld', '--', server_file, conflict_file]
             if self.runner:
                 res = self.runner(meld_cmd)
                 if asyncio.iscoroutine(res):
@@ -94,11 +115,17 @@ class ConflictResolver:
                 returncode = await proc.wait()
 
             if returncode == 0:
+                try:
+                    after_hash = self._compute_sha256(server_file)
+                except OSError:
+                    return False
+                if after_hash == before_hash:
+                    return False
                 if self.api:
                     res = await self._upload_with_expected_rev(rel_path, server_file, expected_rev)
                     if res and 'revision' in res:
                         rev = res['revision']
-                        sha256 = self._compute_sha256(server_file)
+                        sha256 = after_hash
                         st = os.stat(server_file)
                         self.db.upsert_file(rel_path, sha256, st.st_size, st.st_mtime, rev, False)
                     else:
@@ -153,20 +180,8 @@ def format_inline_diff(server_file: Path | str, conflict_file: Path | str, max_l
     except Exception:
         return click.style("(Error reading files for diff)", fg="red")
 
-    def sanitize(lines):
-        out = []
-        for line in lines:
-            sanitized = []
-            for ch in line:
-                if (ch < ' ' and ch not in ('\t', '\n')) or ch == '\x1b':
-                    sanitized.append('?')
-                else:
-                    sanitized.append(ch)
-            out.append(''.join(sanitized))
-        return out
-        
-    server_lines = sanitize(server_lines)
-    conflict_lines = sanitize(conflict_lines)
+    server_lines = [sanitize_terminal_text(line, preserve_tab=True) for line in server_lines]
+    conflict_lines = [sanitize_terminal_text(line, preserve_tab=True) for line in conflict_lines]
 
     diff = list(difflib.unified_diff(
         server_lines, conflict_lines,

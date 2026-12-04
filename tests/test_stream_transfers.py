@@ -246,3 +246,107 @@ def test_atomic_write_respects_umask_for_new_files(tmp_path: Path):
     BaseEngine._atomic_write_bytes(f, b"hello")
     actual_mode = stat_module.S_IMODE(f.stat().st_mode)
     assert actual_mode == expected_mode
+
+
+@pytest.mark.asyncio
+async def test_unreadable_large_file_does_not_stop_other_uploads(tmp_path: Path):
+    import os
+    from client.engine import SyncEngine
+    from client.db import LocalDB
+    from client.api import STREAM_THRESHOLD
+
+    db = LocalDB(tmp_path / ".syncme" / "db.sqlite")
+    db.set_initialized(True)
+    db.set_last_server_revision(0)
+    api = AsyncMock()
+    api.get_state.return_value = {"files": [], "last_revision": 0}
+    api.upload_file.return_value = {"revision": 1}
+
+    engine = SyncEngine(tmp_path, db, api)
+
+    unreadable = tmp_path / "b_unreadable.bin"
+    unreadable.write_bytes(b"X" * (STREAM_THRESHOLD + 100))
+    readable_a = tmp_path / "a_readable.bin"
+    readable_a.write_bytes(b"A" * (STREAM_THRESHOLD + 100))
+    readable_c = tmp_path / "c_readable.bin"
+    readable_c.write_bytes(b"C" * (STREAM_THRESHOLD + 100))
+
+    os.chmod(unreadable, 0o000)
+    try:
+        await engine.reconcile()
+    finally:
+        os.chmod(unreadable, 0o600)
+
+    uploaded = {call[0][0] for call in api.upload_file.call_args_list}
+    assert "a_readable.bin" in uploaded
+    assert "c_readable.bin" in uploaded
+    assert "b_unreadable.bin" not in uploaded
+    db.close()
+
+
+@pytest.mark.asyncio
+async def test_stream_download_230_byte_filename_no_enametoolong(tmp_path: Path):
+    import hashlib
+    from client.engine import SyncEngine
+    from client.db import LocalDB
+    from client.api import STREAM_THRESHOLD
+
+    long_name = "a" * 226 + ".bin"
+    assert len(long_name.encode("utf-8")) == 230
+
+    large_payload = b"L" * (STREAM_THRESHOLD + 128)
+    large_sha = hashlib.sha256(large_payload).hexdigest()
+
+    class MockStreamResponse:
+        status_code = 200
+        def raise_for_status(self):
+            pass
+        async def aiter_bytes(self):
+            yield large_payload
+
+    class MockStreamContext:
+        async def __aenter__(self):
+            return MockStreamResponse()
+        async def __aexit__(self, exc_type, exc_val, exc_tb):
+            pass
+
+    # 1. Test reconcile() streaming download
+    reconcile_dir = tmp_path / "reconcile_ws"
+    reconcile_dir.mkdir()
+    db1 = LocalDB(reconcile_dir / ".syncme" / "db.sqlite")
+    db1.set_initialized(True)
+    api1 = APIClient("http://localhost:8000", "test-token", "client-id")
+    api1.get_state = AsyncMock(return_value={
+        "files": [{"path": long_name, "revision": 1, "size": len(large_payload), "sha256": large_sha, "is_deleted": False}],
+        "latest_revision": 1,
+    })
+
+    with patch.object(api1.client, "stream", return_value=MockStreamContext()):
+        engine1 = SyncEngine(reconcile_dir, db1, api1)
+        await engine1.reconcile()
+
+    assert (reconcile_dir / long_name).exists()
+    assert (reconcile_dir / long_name).read_bytes() == large_payload
+    assert db1.get_last_server_revision() == 1
+    await api1.close()
+    db1.close()
+
+    # 2. Test initial_sync() streaming download
+    init_dir = tmp_path / "init_ws"
+    init_dir.mkdir()
+    db2 = LocalDB(init_dir / ".syncme" / "db.sqlite")
+    api2 = APIClient("http://localhost:8000", "test-token", "client-id")
+    api2.get_state = AsyncMock(return_value={
+        "files": [{"path": long_name, "revision": 1, "size": len(large_payload), "sha256": large_sha, "is_deleted": False}],
+        "latest_revision": 1,
+    })
+
+    with patch.object(api2.client, "stream", return_value=MockStreamContext()):
+        engine2 = SyncEngine(init_dir, db2, api2)
+        summary = await engine2.initial_sync()
+
+    assert summary["downloaded"] == 1
+    assert summary["failed"] == 0
+    assert (init_dir / long_name).read_bytes() == large_payload
+    await api2.close()
+    db2.close()

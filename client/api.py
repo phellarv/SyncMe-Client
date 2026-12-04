@@ -2,6 +2,7 @@ import asyncio
 import inspect
 import os
 import time
+import urllib.parse
 import httpx
 import json
 from pathlib import Path
@@ -22,10 +23,14 @@ class APIClient:
         }
         self.client = httpx.AsyncClient(headers=self.headers, timeout=httpx.Timeout(connect=15.0, read=timeout, write=timeout, pool=15.0))
 
+    @property
+    def _quoted_workspace_id(self) -> str:
+        return urllib.parse.quote(self.workspace_id, safe="")
+
     async def get_state(self, since_revision: int = 0) -> Dict[str, Any]:
         for attempt in range(3):
             try:
-                resp = await self.client.get(f"{self.server_url}/api/v1/workspaces/{self.workspace_id}/sync/state", params={"since_revision": since_revision})
+                resp = await self.client.get(f"{self.server_url}/api/v1/workspaces/{self._quoted_workspace_id}/sync/state", params={"since_revision": since_revision})
                 resp.raise_for_status()
                 return resp.json()
             except (httpx.TimeoutException, getattr(httpx, "TransportError", Exception), getattr(httpx, "NetworkError", Exception)) as e:
@@ -34,9 +39,10 @@ class APIClient:
                 await asyncio.sleep(1.0 * (2 ** attempt))
 
     async def download_file(self, path: str) -> bytes:
+        quoted = urllib.parse.quote(path)
         for attempt in range(3):
             try:
-                resp = await self.client.get(f"{self.server_url}/api/v1/workspaces/{self.workspace_id}/files/{path}")
+                resp = await self.client.get(f"{self.server_url}/api/v1/workspaces/{self._quoted_workspace_id}/files/{quoted}")
                 resp.raise_for_status()
                 return resp.content
             except (httpx.TimeoutException, getattr(httpx, "TransportError", Exception), getattr(httpx, "NetworkError", Exception)) as e:
@@ -46,13 +52,15 @@ class APIClient:
 
     async def download_file_to_path(self, path: str, target: Path, expected_sha256: Optional[str] = None) -> str:
         import hashlib
+        import tempfile
         target.parent.mkdir(parents=True, exist_ok=True)
-        part_file = target.with_name(f".syncme-tmp-{target.name.lstrip('.')}.part-{time.time_ns()}")
+        with tempfile.NamedTemporaryFile(dir=target.parent, prefix=".syncme-tmp-", suffix=".part", delete=False) as tf:
+            part_file = Path(tf.name)
         try:
             for attempt in range(3):
                 try:
                     digest = hashlib.sha256()
-                    async with self.client.stream("GET", f"{self.server_url}/api/v1/workspaces/{self.workspace_id}/files/{path}") as resp:
+                    async with self.client.stream("GET", f"{self.server_url}/api/v1/workspaces/{self._quoted_workspace_id}/files/{urllib.parse.quote(path)}") as resp:
                         resp.raise_for_status()
                         with open(part_file, "wb") as f:
                             async for chunk in resp.aiter_bytes():
@@ -61,7 +69,7 @@ class APIClient:
                             f.flush()
                             os.fsync(f.fileno())
                     hex_digest = digest.hexdigest()
-                    if expected_sha256 and hex_digest != expected_sha256:
+                    if expected_sha256 is not None and (not expected_sha256 or hex_digest != expected_sha256):
                         part_file.unlink(missing_ok=True)
                         raise ValueError(f"Hash mismatch for {path}")
                     os.replace(part_file, target)
@@ -97,7 +105,7 @@ class APIClient:
                     body = file_streamer()
                 else:
                     body = content
-                resp = await self.client.put(f"{self.server_url}/api/v1/workspaces/{self.workspace_id}/files/{path}", headers=headers, content=body)
+                resp = await self.client.put(f"{self.server_url}/api/v1/workspaces/{self._quoted_workspace_id}/files/{urllib.parse.quote(path)}", headers=headers, content=body)
                 resp.raise_for_status()
                 return resp.json()
             except (httpx.TimeoutException, getattr(httpx, "TransportError", Exception), getattr(httpx, "NetworkError", Exception)) as e:
@@ -114,7 +122,7 @@ class APIClient:
             headers["If-Match"] = str(expected_revision)
         for attempt in range(3):
             try:
-                resp = await self.client.delete(f"{self.server_url}/api/v1/workspaces/{self.workspace_id}/files/{path}", headers=headers)
+                resp = await self.client.delete(f"{self.server_url}/api/v1/workspaces/{self._quoted_workspace_id}/files/{urllib.parse.quote(path)}", headers=headers)
                 resp.raise_for_status()
                 return resp.json()
             except (httpx.TimeoutException, getattr(httpx, "TransportError", Exception), getattr(httpx, "NetworkError", Exception)) as e:
@@ -123,7 +131,7 @@ class APIClient:
                 await asyncio.sleep(1.0 * (2 ** attempt))
 
     async def listen_events(self) -> AsyncGenerator[Dict[str, Any], None]:
-        async with self.client.stream("GET", f"{self.server_url}/api/v1/workspaces/{self.workspace_id}/events",
+        async with self.client.stream("GET", f"{self.server_url}/api/v1/workspaces/{self._quoted_workspace_id}/events",
                                       # the server pings every 15 s, so 60 s of silence means a dead connection
                                       timeout=httpx.Timeout(connect=15.0, read=60.0, write=15.0, pool=15.0)) as response:
             response.raise_for_status()
@@ -143,30 +151,27 @@ class APIClient:
         await self.client.aclose()
 
     async def get_history(self, path: str, limit: int = 50) -> Dict[str, Any]:
-        import urllib.parse
         resp = await self.client.get(
-            f"{self.server_url}/api/v1/workspaces/{self.workspace_id}/history/{urllib.parse.quote(path)}",
+            f"{self.server_url}/api/v1/workspaces/{self._quoted_workspace_id}/history/{urllib.parse.quote(path)}",
             params={"limit": limit}
         )
         resp.raise_for_status()
         return resp.json()
 
     async def get_history_revision(self, path: str, revision: int) -> bytes:
-        import urllib.parse
         resp = await self.client.get(
-            f"{self.server_url}/api/v1/workspaces/{self.workspace_id}/revisions/{revision}/{urllib.parse.quote(path)}"
+            f"{self.server_url}/api/v1/workspaces/{self._quoted_workspace_id}/revisions/{revision}/{urllib.parse.quote(path)}"
         )
         resp.raise_for_status()
         return resp.content
 
     async def restore_history(self, path: str, restore_revision: int, expected_revision: Optional[int] = None) -> Dict[str, Any]:
-        import urllib.parse
         payload = {"restore_revision": restore_revision}
         if expected_revision is not None:
             payload["expected_revision"] = expected_revision
             
         resp = await self.client.post(
-            f"{self.server_url}/api/v1/workspaces/{self.workspace_id}/history/{urllib.parse.quote(path)}/restore",
+            f"{self.server_url}/api/v1/workspaces/{self._quoted_workspace_id}/history/{urllib.parse.quote(path)}/restore",
             json=payload
         )
         resp.raise_for_status()
