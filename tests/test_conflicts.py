@@ -729,7 +729,7 @@ async def test_resolve_conflict_local_passes_expected_revision_and_preserves_on_
     assert ok is False
     assert server_file.read_text() == "server version"
     assert conflict_file.read_text() == "local conflict version"
-    api.upload_file.assert_called_once_with("doc.txt", str(conflict_file), expected_revision=7)
+    api.upload_file.assert_called_once_with("doc.txt", Path(conflict_file), expected_revision=7)
 
     # 2. When upload succeeds, server_file is updated and conflict_file is unlinked
     api.upload_file.reset_mock()
@@ -738,7 +738,7 @@ async def test_resolve_conflict_local_passes_expected_revision_and_preserves_on_
     assert ok is True
     assert server_file.read_text() == "local conflict version"
     assert not conflict_file.exists()
-    api.upload_file.assert_called_once_with("doc.txt", str(conflict_file), expected_revision=7)
+    api.upload_file.assert_called_once_with("doc.txt", Path(conflict_file), expected_revision=7)
     db.close()
 
 
@@ -778,3 +778,125 @@ def test_get_conflict_resolver_closes_non_matching_dbs():
         db1.close.assert_called_once()
         db2.close.assert_not_called()
         asyncio.run(resolver.api.close())
+
+
+# ===========================================================================
+# Plan 0001 step 1: real APIClient payload and symlink-safe copy
+# ===========================================================================
+
+def _real_api_with_capture():
+    import httpx
+    from client.api import APIClient
+
+    captured = []
+
+    async def handler(request):
+        captured.append(await request.aread())
+        return httpx.Response(200, json={"revision": 9})
+
+    api = APIClient("https://sync.example.org", "k" * 43, "laptop", workspace_id="ws1")
+    api.client = httpx.AsyncClient(transport=httpx.MockTransport(handler), headers=api.headers)
+    return api, captured
+
+
+@pytest.mark.asyncio
+async def test_resolve_local_with_real_api_client_uploads_file_bytes(tmp_path: Path):
+    db = LocalDB(tmp_path / "test.db")
+    server_file = tmp_path / "doc.txt"
+    conflict_file = tmp_path / "doc.conflict.123.txt"
+    server_file.write_bytes(b"server version")
+    conflict_file.write_bytes(b"local conflict bytes")
+    cid = db.record_conflict("default", "doc.txt", str(server_file), str(conflict_file))
+    api, captured = _real_api_with_capture()
+    try:
+        ok = await ConflictResolver(db=db, api=api).resolve_conflict(cid, "local")
+    finally:
+        await api.close()
+        db.close()
+    assert ok is True
+    assert captured == [b"local conflict bytes"]
+    assert server_file.read_bytes() == b"local conflict bytes"
+
+
+@pytest.mark.asyncio
+async def test_resolve_meld_with_real_api_client_uploads_file_bytes(tmp_path: Path):
+    db = LocalDB(tmp_path / "test.db")
+    server_file = tmp_path / "doc.txt"
+    conflict_file = tmp_path / "doc.conflict.123.txt"
+    server_file.write_bytes(b"server version")
+    conflict_file.write_bytes(b"local conflict bytes")
+    cid = db.record_conflict("default", "doc.txt", str(server_file), str(conflict_file))
+
+    def runner(cmd):
+        server_file.write_bytes(b"merged bytes")
+        return 0
+
+    api, captured = _real_api_with_capture()
+    try:
+        ok = await ConflictResolver(db=db, api=api, runner=runner).resolve_conflict(cid, "meld")
+    finally:
+        await api.close()
+        db.close()
+    assert ok is True
+    assert captured == [b"merged bytes"]
+
+
+@pytest.mark.asyncio
+async def test_resolve_local_refuses_symlinked_server_file(tmp_path: Path):
+    db = LocalDB(tmp_path / "test.db")
+    outside = tmp_path / "outside.txt"
+    outside.write_text("do not touch")
+    server_file = tmp_path / "doc.txt"
+    server_file.symlink_to(outside)
+    conflict_file = tmp_path / "doc.conflict.123.txt"
+    conflict_file.write_text("local conflict version")
+    cid = db.record_conflict("default", "doc.txt", str(server_file), str(conflict_file))
+    api = AsyncMock()
+    api.upload_file.return_value = {"revision": 2}
+
+    ok = await ConflictResolver(db=db, api=api).resolve_conflict(cid, "local")
+    db.close()
+
+    assert ok is False
+    assert outside.read_text() == "do not touch"
+    assert server_file.is_symlink()
+    assert conflict_file.exists()
+    api.upload_file.assert_not_called()
+
+
+@pytest.mark.asyncio
+async def test_resolve_local_without_api_refuses_symlinked_server_file(tmp_path: Path):
+    db = LocalDB(tmp_path / "test.db")
+    outside = tmp_path / "outside.txt"
+    outside.write_text("do not touch")
+    server_file = tmp_path / "doc.txt"
+    server_file.symlink_to(outside)
+    conflict_file = tmp_path / "doc.conflict.123.txt"
+    conflict_file.write_text("local conflict version")
+    cid = db.record_conflict("default", "doc.txt", str(server_file), str(conflict_file))
+
+    ok = await ConflictResolver(db=db, api=None).resolve_conflict(cid, "local")
+    db.close()
+
+    assert ok is False
+    assert outside.read_text() == "do not touch"
+
+
+# --- Plan 0001 step 6: conflict CLI output is sanitized -------------------------------------------
+
+def test_cli_conflicts_list_and_resolve_sanitize_terminal_output():
+    evil = "x\x1b[31mred\u202e.txt"
+    mock_db = MagicMock()
+    mock_db.get_pending_conflicts.return_value = [
+        {"id": 1, "workspace": "default", "rel_path": evil, "server_file": "/nonexistent/s", "conflict_file": "/nonexistent/c"}
+    ]
+    resolver = MagicMock()
+    resolver.api.close = AsyncMock()
+    with patch("client.cli.get_local_dbs", return_value=[("default", mock_db)]), \
+         patch("client.cli._require_server_config"), \
+         patch("client.cli.get_conflict_resolver", return_value=resolver):
+        listed = CliRunner().invoke(cli, ["conflicts", "list"])
+        resolved = CliRunner().invoke(cli, ["conflicts", "resolve"], input="q\n")
+    assert evil.replace("\x1b", "?").replace("\u202e", "?") in listed.output
+    for out in (listed.output, resolved.output):
+        assert "\x1b" not in out and "\u202e" not in out

@@ -271,3 +271,68 @@ async def test_sync_engine_watch_loop_missing_dir_does_not_crash(tmp_path, capsy
     out = capsys.readouterr().out
     assert "Warning:" in out
     assert "watcher" in out.lower()
+
+
+# --- Plan 0001 step 4: a failing loop cancels its siblings and the engine's tasks -----------------
+
+
+def _hanging(record, name):
+    async def hang():
+        try:
+            await asyncio.Event().wait()
+        except asyncio.CancelledError:
+            record.append(name)
+            raise
+    return hang
+
+
+@pytest.mark.asyncio
+async def test_run_cancels_sibling_loops_and_tasks_when_one_loop_fails(rig):
+    cancelled = []
+    rig.engine._watch_loop = _hanging(cancelled, "watch")
+    rig.engine._poll_loop = _hanging(cancelled, "poll")
+    rig.engine._sse_loop = AsyncMock(side_effect=http_error(401))
+    notify = asyncio.create_task(_hanging(cancelled, "notify")())
+    rig.engine._tasks.add(notify)
+    notify.add_done_callback(rig.engine._tasks.discard)
+
+    with pytest.raises(httpx.HTTPStatusError):
+        await asyncio.wait_for(rig.engine.run(), 5)
+
+    assert sorted(cancelled) == ["notify", "poll", "watch"]
+    assert notify.cancelled()
+
+
+@pytest.mark.asyncio
+async def test_file_watch_loop_cancels_sibling_watchers_when_one_fails(tmp_path, monkeypatch):
+    cancelled = []
+    created = []
+
+    class Failing(FakeWatcher):
+        def __init__(self, parent, *args, **kwargs):
+            super().__init__()
+            self.parent = parent
+            created.append(self)
+
+        async def get_batches(self):
+            if self.parent.name == "bad":
+                raise RuntimeError("watcher died")
+            try:
+                await asyncio.Event().wait()
+            except asyncio.CancelledError:
+                cancelled.append(self.parent.name)
+                raise
+            yield []
+
+    monkeypatch.setattr(file_engine_module, "Watcher", Failing)
+    confs = [
+        FileConfig(local_path=tmp_path / "good" / "a.txt", workspace="ws", remote_path="a.txt"),
+        FileConfig(local_path=tmp_path / "bad" / "b.txt", workspace="ws", remote_path="b.txt"),
+    ]
+    engine = FileGroupEngine("ws", confs, LocalDB(tmp_path / "ws.db"), AsyncMock(), ServerConfig())
+
+    with pytest.raises(RuntimeError):
+        await asyncio.wait_for(engine._watch_loop(), 5)
+
+    assert cancelled == ["good"]
+    assert len(created) == 2 and all(w.stopped for w in created)

@@ -13,6 +13,7 @@ from client.config import settings, save_default_config, load_config, ConfigErro
 from client.db import LocalDB
 from client.api import APIClient
 from client.engine import SyncEngine
+from client.base_engine import gather_cancel_on_error
 from client.archive import list_archive, restore_file
 from client.errors import EXIT_AUTH, is_auth_error
 
@@ -189,9 +190,9 @@ def init(directory, conflict_strategy):
         def conflict_callback(rel_path, server_file, local_file):
             nonlocal apply_to_all
             if apply_to_all:
-                click.echo(f"[{d_conf.name}] Conflict: {rel_path} -> {'server' if apply_to_all == 's' else 'local'} wins (applied to all)")
+                click.echo(f"[{d_conf.name}] Conflict: {sanitize_terminal_text(rel_path)} -> {'server' if apply_to_all == 's' else 'local'} wins (applied to all)")
                 return apply_to_all
-            click.echo(f"[{d_conf.name}] Conflict detected for: {rel_path}")
+            click.echo(f"[{d_conf.name}] Conflict detected for: {sanitize_terminal_text(rel_path)}")
             click.echo(f"  Local:  size={local_file.get('size')}, mtime={local_file.get('mtime')}")
             click.echo(f"  Server: size={server_file.get('size')}, mtime={server_file.get('mtime')}")
             effective_strategy = conflict_strategy
@@ -226,10 +227,14 @@ def init(directory, conflict_strategy):
         finally:
             await _close_engine(engine)
 
+    done = 0
     try:
         for d_conf, engine in engines:
+            done += 1
             _run_guarded(_init_engine(d_conf, engine))
     finally:
+        # Each started engine closed itself; close the clients of the ones never reached.
+        _close_engines_sync(engines[done:])
         for _, engine in engines:
             _close_engine_db(engine)
 
@@ -252,7 +257,7 @@ def run(directory):
         
     async def _run_all():
         try:
-            await asyncio.gather(*[engine.run() for _, engine in engines])
+            await gather_cancel_on_error(*[engine.run() for _, engine in engines])
         finally:
             await _close_engines(engines)
 
@@ -268,18 +273,28 @@ def sync(directory):
         click.echo(f"Directory '{directory}' not found in config.")
         sys.exit(1)
 
+    try:
+        for d_conf, engine in engines:
+            check_initialized(engine, d_conf.name)
+    except SystemExit:
+        _close_engines_sync(engines)
+        raise
+
     async def _sync_engine(d_conf, engine):
         try:
-            check_initialized(engine, d_conf.name)
             await engine.reconcile()
             click.echo(f"[{d_conf.name}] Sync complete")
         finally:
             await _close_engine(engine)
 
+    done = 0
     try:
         for d_conf, engine in engines:
+            done += 1
             _run_guarded(_sync_engine(d_conf, engine))
     finally:
+        # Each started engine closed itself; close the clients of the ones never reached.
+        _close_engines_sync(engines[done:])
         for _, engine in engines:
             _close_engine_db(engine)
 
@@ -417,7 +432,7 @@ def archive_list(directory):
             archives.extend(list_archive(base_dir))
         click.echo(f"[{d_conf.name}] {len(archives)} archives found:")
         for a in archives:
-            click.echo(f"  {a['name']} (size: {a['size']})")
+            click.echo(f"  {sanitize_terminal_text(a['name'])} (size: {a['size']})")
 
 @archive.command(name="restore")
 @click.argument("archive_name")
@@ -447,9 +462,9 @@ def archive_restore(archive_name, target_path, directory):
         except (FileNotFoundError, UnsafePathError) as e:
             last_err = e
     if not restored and last_err is not None:
-        click.secho(f"Error: {last_err}", fg="red", bold=True)
+        click.secho(f"Error: {sanitize_terminal_text(str(last_err))}", fg="red", bold=True)
         sys.exit(1)
-    click.echo(f"Restored {archive_name} to {target_path} in {d_conf.name}")
+    click.echo(f"Restored {sanitize_terminal_text(archive_name)} to {sanitize_terminal_text(target_path)} in {d_conf.name}")
 
 
 def get_local_dbs():
@@ -517,9 +532,9 @@ def conflicts_list():
             pending = db.get_pending_conflicts(workspace)
             if pending:
                 found = True
-                click.echo(f"Workspace: {workspace}")
+                click.echo(f"Workspace: {sanitize_terminal_text(str(workspace))}")
                 for c in pending:
-                    click.echo(f"  [{c['id']}] {c['rel_path']}")
+                    click.echo(f"  [{c['id']}] {sanitize_terminal_text(str(c['rel_path']))}")
         if not found:
             click.echo("No pending conflicts found.")
     finally:
@@ -582,7 +597,7 @@ def conflicts_resolve():
                     
                 found = True
                 for c in pending:
-                    click.echo(f"\nConflict in workspace {workspace}: {c['rel_path']}")
+                    click.echo(f"\nConflict in workspace {sanitize_terminal_text(str(workspace))}: {sanitize_terminal_text(str(c['rel_path']))}")
                     diff_str = format_inline_diff(c.get('server_file'), c.get('conflict_file'))
                     click.echo(diff_str)
                     
@@ -612,7 +627,7 @@ def conflicts_resolve():
                     except Exception as e:
                         if is_auth_error(e):
                             raise
-                        click.echo(f"Error during resolution: {e}")
+                        click.echo(f"Error during resolution: {sanitize_terminal_text(str(e))}")
             return found
         finally:
             for resolver in opened_resolvers:
@@ -672,10 +687,12 @@ def _find_file_in_engines(engines, file_path, *, workspace_relative: bool = Fals
         local_path = Path(d_conf.local_path).resolve()
         try:
             rel_path = file_path_obj.relative_to(local_path)
-            resolved_path = str(rel_path).replace("\\", "/")
-            return engine, resolved_path, file_path_obj
         except ValueError:
-            pass
+            continue
+        resolved_path = unicodedata.normalize("NFC", str(rel_path).replace("\\", "/"))
+        if resolved_path == ".":
+            continue  # the sync root itself is not a file
+        return engine, resolved_path, file_path_obj
     # 3. Workspace-relative fallback when -d/--directory is explicitly specified
     if workspace_relative and not Path(file_path).is_absolute():
         from client.pathsafe import UnsafePathError, safe_join

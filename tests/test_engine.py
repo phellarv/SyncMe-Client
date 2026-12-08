@@ -290,3 +290,40 @@ async def test_reconcile_nfd_filename_not_deleted_or_reuploaded(sync_engine, tmp
     assert sync_engine.api.upload_file.call_count == 1
     assert sync_engine.db.get_file(nfc_name) is not None
 
+
+
+# --- Plan 0001 step 6: deletions skipped if sync_dir vanishes; watcher always stopped -------------
+
+@pytest.mark.asyncio
+async def test_reconcile_skips_deletions_when_sync_dir_disappears_during_scan(tmp_path):
+    import shutil
+    root = tmp_path / "sync"
+    root.mkdir()
+    db = LocalDB(tmp_path / "state.db")
+    db.set_initialized(True)
+    db.upsert_file("a.txt", "0" * 64, 1, 1.0, 1, False)
+    db.upsert_file("b.txt", "1" * 64, 1, 1.0, 1, False)
+    api = AsyncMock()
+    api.get_state.return_value = {"files": [], "latest_revision": 1}
+    engine = SyncEngine(root, db, api)
+
+    def vanish():
+        shutil.rmtree(root)  # e.g. an unmounted drive
+        return [], set()
+
+    engine._scan_local_tree = vanish
+    await engine.reconcile()
+
+    api.delete_file.assert_not_called()
+    db.close()
+
+
+@pytest.mark.asyncio
+async def test_watch_loop_stops_watcher_when_start_fails(sync_engine):
+    watcher = MagicMock()
+    watcher.start.side_effect = OSError("inotify watch limit reached")
+    sync_engine.watcher = watcher
+
+    await sync_engine._watch_loop()
+
+    watcher.stop.assert_called_once()

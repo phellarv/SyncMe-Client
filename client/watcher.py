@@ -1,6 +1,7 @@
 import time
 import asyncio
 import threading
+import unicodedata
 from pathlib import Path
 from watchdog.observers import Observer
 from watchdog.events import FileSystemEventHandler
@@ -25,7 +26,10 @@ class SyncEventHandler(FileSystemEventHandler):
         self.replace_symlinks = replace_symlinks
         self.exceptions = tuple(exceptions or ())
         self.use_ignore = use_ignore
-        self.watch_filenames = frozenset(watch_filenames) if watch_filenames is not None else None
+        # NFC, like the relative paths from _get_rel_path, so both sides compare equal.
+        self.watch_filenames = (
+            frozenset(unicodedata.normalize("NFC", n) for n in watch_filenames) if watch_filenames is not None else None
+        )
 
     def _is_path_allowed(self, rel_path: str, is_dir: bool = False) -> bool:
         if not rel_path:
@@ -40,15 +44,16 @@ class SyncEventHandler(FileSystemEventHandler):
         return True
 
     def _get_rel_path(self, path: str) -> str:
+        """Path relative to the watched directory, NFC-normalized and "/"-separated ("" if outside)."""
         p = Path(path)
         try:
-            return str(p.relative_to(self.watch_dir))
+            rel = p.relative_to(self.watch_dir)
         except ValueError:
-            pass
-        try:
-            return str(p.relative_to(self.sync_dir))
-        except ValueError:
-            return ""
+            try:
+                rel = p.relative_to(self.sync_dir)
+            except ValueError:
+                return ""
+        return unicodedata.normalize("NFC", str(rel).replace(os.sep, "/"))
 
     def _walk_dir_files(self, dir_path: Path):
         if not dir_path.is_dir():

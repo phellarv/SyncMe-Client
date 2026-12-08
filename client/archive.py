@@ -67,15 +67,20 @@ def list_archive(sync_dir: Path) -> List[Dict[str, str]]:
     return results
 
 def restore_file(sync_dir: Path, archive_name: str, target_rel_path: str):
-    from client.pathsafe import safe_join
+    from client.pathsafe import UnsafePathError, atomic_copy_file, safe_join
     archive_dir = get_archive_dir(sync_dir)
     archive_path = safe_join(archive_dir, archive_name)
-    
-    if not archive_path.exists():
+
+    if archive_path.is_symlink():
+        raise UnsafePathError(f"Archive {archive_name} is a symlink")
+    if not archive_path.is_file():
         raise FileNotFoundError(f"Archive {archive_name} not found")
-        
-    clean_target = target_rel_path.lstrip("/\\")
-    target_path = safe_join(sync_dir, clean_target)
+
+    if target_rel_path.startswith(("/", "\\")):
+        raise UnsafePathError(f"target path must be relative to the sync directory: {target_rel_path!r}")
+    target_path = safe_join(sync_dir, target_rel_path)
+    if target_path.is_symlink():
+        raise UnsafePathError(f"refusing to overwrite symlink: {target_rel_path!r}")
     target_path.parent.mkdir(parents=True, exist_ok=True)
-    
-    shutil.copy2(archive_path, target_path)
+
+    atomic_copy_file(archive_path, target_path)

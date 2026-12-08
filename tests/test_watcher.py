@@ -289,3 +289,66 @@ async def test_watcher_ignores_exceptions(tmp_path: Path):
         assert not any(r == "fil1" for r, _ in events)
     finally:
         watcher.stop()
+
+
+# --- Plan 0001 step 6: NFC-normalized, "/"-separated relative paths ------------------------------
+
+def test_event_handler_rel_path_is_nfc_and_slash_separated(tmp_path: Path):
+    import unicodedata
+    from client.watcher import SyncEventHandler
+
+    handler = SyncEventHandler(tmp_path, lambda *a: None)
+    nfd = unicodedata.normalize("NFD", "café")
+    rel = handler._get_rel_path(str(tmp_path / "sub" / f"{nfd}.txt"))
+    assert rel == "sub/café.txt"
+    assert unicodedata.is_normalized("NFC", rel)
+
+
+def test_event_handler_watch_filenames_match_across_normalization(tmp_path: Path):
+    import unicodedata
+    from client.watcher import SyncEventHandler
+
+    nfd_name = unicodedata.normalize("NFD", "café.txt")
+    seen = []
+    handler = SyncEventHandler(tmp_path, lambda rel, kind: seen.append(rel), use_ignore=False, watch_filenames={nfd_name})
+
+    class Event:
+        is_directory = False
+        src_path = str(tmp_path / nfd_name)
+        event_type = "modified"
+
+    (tmp_path / nfd_name).write_text("x")
+    handler.on_modified(Event())
+    assert seen == ["café.txt"]
+
+
+@pytest.mark.asyncio
+async def test_file_engine_watch_loop_matches_nfd_local_path(tmp_path: Path, monkeypatch):
+    import unicodedata
+    import client.file_engine as file_engine_module
+    from client.config import FileConfig, ServerConfig
+    from client.file_engine import FileGroupEngine
+
+    nfd_name = unicodedata.normalize("NFD", "café.txt")
+
+    class FakeWatcher:
+        def __init__(self, sync_dir, *args, **kwargs):
+            self.sync_dir = sync_dir
+
+        def start(self, loop=None):
+            pass
+
+        def stop(self):
+            pass
+
+        async def get_batches(self):
+            yield [("café.txt", "modified")]
+
+    monkeypatch.setattr(file_engine_module, "Watcher", FakeWatcher)
+    conf = FileConfig(local_path=tmp_path / nfd_name, workspace="ws", remote_path="cafe.txt")
+    engine = FileGroupEngine("ws", [conf], LocalDB(tmp_path / "ws.db"), AsyncMock(), ServerConfig())
+    engine._reconcile_safely = AsyncMock()
+
+    await asyncio.wait_for(engine._watch_loop(), 5)
+
+    engine._reconcile_safely.assert_awaited_once()

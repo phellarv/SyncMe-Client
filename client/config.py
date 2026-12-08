@@ -1,3 +1,4 @@
+import math
 import os
 import re
 import sys
@@ -17,6 +18,20 @@ class ServerConfig(BaseModel):
     debounce_seconds: float = 1.0
     poll_interval_seconds: int = 300
     request_timeout: float = 300.0
+
+    @field_validator("debounce_seconds", "request_timeout")
+    @classmethod
+    def validate_positive_finite(cls, v: float) -> float:
+        if not math.isfinite(v) or v <= 0:
+            raise ValueError("must be a finite number greater than 0")
+        return v
+
+    @field_validator("poll_interval_seconds")
+    @classmethod
+    def validate_non_negative(cls, v: int) -> int:
+        if v < 0:
+            raise ValueError("must not be negative")
+        return v
 
 class ConfigError(Exception):
     pass
@@ -180,10 +195,13 @@ class FileConfig(BaseModel):
     def expand_local_path(self):
         if self.local_path:
             self.local_path = Path(os.path.expanduser(str(self.local_path)))
-        if not self.remote_path and self.local_path:
+        if self.remote_path is None and self.local_path:
             self.remote_path = self.local_path.name
-        if self.remote_path:
+        if self.remote_path is not None:
             self.remote_path = unicodedata.normalize("NFC", self.remote_path.lstrip("/"))
+            if (not self.remote_path or "\\" in self.remote_path or "\x00" in self.remote_path
+                    or ".." in self.remote_path.split("/")):
+                raise ValueError(f"remote_path must be a relative path without '..', '\\' or NUL: {self.remote_path!r}")
         return self
 
 class ClientConfig(BaseModel):
@@ -314,7 +332,13 @@ def load_config(path: Optional[Path] = None) -> ClientConfig:
             raise ConfigError("SYNCME_SYNC_DIR is set, but no directories are configured.")
         config.directories[0].local_path = Path(os.environ["SYNCME_SYNC_DIR"]).expanduser()
     if "SYNCME_REQUEST_TIMEOUT" in os.environ:
-        config.server.request_timeout = float(os.environ["SYNCME_REQUEST_TIMEOUT"])
+        try:
+            timeout = float(os.environ["SYNCME_REQUEST_TIMEOUT"])
+        except ValueError:
+            timeout = math.nan
+        if not math.isfinite(timeout) or timeout <= 0:
+            raise ConfigError("SYNCME_REQUEST_TIMEOUT must be a finite number of seconds greater than 0.")
+        config.server.request_timeout = timeout
 
     return config
 

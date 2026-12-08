@@ -1,6 +1,6 @@
-import asyncio
 import os
 import time
+import unicodedata
 from pathlib import Path
 import httpx
 
@@ -11,7 +11,7 @@ from client.errors import is_auth_error
 from client.archive import archive_file
 from client.watcher import Watcher
 from client.notifications import handle_conflict_notification
-from client.base_engine import BaseEngine, get_file_sha256, prepare_upload_payload
+from client.base_engine import BaseEngine, gather_cancel_on_error, get_file_sha256, prepare_upload_payload
 
 
 class FileGroupEngine(BaseEngine):
@@ -124,12 +124,13 @@ class FileGroupEngine(BaseEngine):
                     continue
                 try:
                     stat = full_path.stat()
+                    sha = get_file_sha256(full_path)
                 except (FileNotFoundError, OSError):
                     continue
                 local_files[path] = {
                     "path": full_path,
                     "stat": stat,
-                    "sha256": get_file_sha256(full_path)
+                    "sha256": sha
                 }
 
             summary = {"uploaded": 0, "downloaded": 0, "conflicts": 0, "unchanged": 0, "failed": 0}
@@ -193,14 +194,18 @@ class FileGroupEngine(BaseEngine):
                     should_reconcile = False
                     w_dir = getattr(w, "sync_dir", None)
                     for rel_path, _ in batch:
+                        rel_path = unicodedata.normalize("NFC", rel_path.replace(os.sep, "/"))
                         if ".conflict." in rel_path or Path(rel_path).name.startswith(".syncme-tmp-"):
                             continue
+                        name = Path(rel_path).name
                         for f in self.files:
+                            # Compare NFC forms: the watcher reports NFC names, config paths may not be.
+                            local_name = unicodedata.normalize("NFC", f.local_path.name)
                             if w_dir is not None:
-                                if (Path(w_dir) / Path(rel_path).name) == f.local_path:
+                                if Path(w_dir) == f.local_path.parent and name == local_name:
                                     should_reconcile = True
                                     break
-                            elif f.local_path.name == rel_path or f.local_path.name == Path(rel_path).name:
+                            elif local_name == rel_path or local_name == name:
                                 should_reconcile = True
                                 break
                         if should_reconcile:
@@ -208,7 +213,7 @@ class FileGroupEngine(BaseEngine):
                     if should_reconcile:
                         await self._reconcile_safely()
 
-            await asyncio.gather(*[pull_events(w) for w in watchers])
+            await gather_cancel_on_error(*[pull_events(w) for w in watchers])
         finally:
             for w in watchers:
                 w.stop()

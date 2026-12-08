@@ -445,3 +445,30 @@ def test_cli_init_honors_per_file_conflict_strategy(tmp_path, monkeypatch):
     db.close()
 
 
+
+
+@pytest.mark.asyncio
+async def test_file_engine_initial_sync_skips_unreadable_file(temp_workspace, mock_api, monkeypatch):
+    """Plan 0001 step 5: an unreadable [[files]] entry must not crash initial_sync."""
+    import client.file_engine as file_engine_mod
+    from client.config import ServerConfig
+
+    bad = temp_workspace / "bad.txt"
+    bad.write_text("x")
+    ok = temp_workspace / "ok.txt"
+    ok.write_text("hello")
+    real_sha = file_engine_mod.get_file_sha256
+
+    def sha(path):
+        if Path(path) == bad:
+            raise PermissionError("unreadable")
+        return real_sha(path)
+
+    monkeypatch.setattr(file_engine_mod, "get_file_sha256", sha)
+    confs = [FileConfig(local_path=bad, remote_path="bad.txt"), FileConfig(local_path=ok, remote_path="ok.txt")]
+    engine = FileGroupEngine("test_ws", confs, LocalDB(temp_workspace / "db.sqlite3"), mock_api, ServerConfig())
+
+    summary = await engine.initial_sync()
+
+    assert mock_api.files["ok.txt"] == b"hello"
+    assert summary["uploaded"] >= 1

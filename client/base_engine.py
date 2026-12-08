@@ -14,7 +14,7 @@ from client.api import APIClient, STREAM_THRESHOLD
 from client.db import LocalDB
 from client.errors import describe_stream_error, is_auth_error
 from client.notifications import handle_conflict_notification
-from client.pathsafe import sha256_matches
+from client.pathsafe import UnsafePathError, atomic_copy_file, sha256_matches
 
 
 _CACHED_UMASK: int | None = None
@@ -54,6 +54,20 @@ def prepare_upload_payload(path: Path, size: int | None = None) -> Path | bytes:
         except OSError:
             size = 0
     return path if size > STREAM_THRESHOLD else path.read_bytes()
+
+
+async def gather_cancel_on_error(*aws):
+    """Like asyncio.gather, but if one awaitable fails (or the caller is cancelled), the
+    others are cancelled and awaited before the first error propagates."""
+    tasks = [asyncio.ensure_future(aw) for aw in aws]
+    try:
+        return await asyncio.gather(*tasks)
+    finally:
+        pending = [t for t in tasks if not t.done()]
+        for t in pending:
+            t.cancel()
+        # return_exceptions: collect the siblings' outcomes without masking the first error.
+        await asyncio.gather(*tasks, return_exceptions=True)
 
 
 class BaseEngine(abc.ABC):
@@ -98,7 +112,9 @@ class BaseEngine(abc.ABC):
     def _should_stream_download(self, file_info: dict) -> bool:
         """Return True if the remote entry should be streamed directly to disk."""
         size = file_info.get("size")
-        if not isinstance(size, int) or size <= STREAM_THRESHOLD:
+        # A missing size (e.g. the entry built from a 409 revision_mismatch) streams too, so an
+        # unknown-size download is never buffered in memory.
+        if size is not None and (not isinstance(size, int) or size <= STREAM_THRESHOLD):
             return False
         if not isinstance(self.api, APIClient):
             return False
@@ -111,14 +127,14 @@ class BaseEngine(abc.ABC):
         return 0o666 & ~_get_process_umask()
 
     @staticmethod
-    def _atomic_write_bytes(full_path: Path, content: bytes) -> None:
-        """Write `content` atomically to `full_path`, preserving existing permissions or applying umask."""
+    def _atomic_write_bytes(full_path: Path, content: bytes, mode: int | None = None) -> None:
+        """Write `content` atomically to `full_path` with `mode`, else the existing permissions or umask."""
         import stat as stat_module
         import tempfile
 
         full_path.parent.mkdir(parents=True, exist_ok=True)
-        old_mode = None
-        if full_path.exists() and not full_path.is_symlink():
+        old_mode = mode
+        if old_mode is None and full_path.exists() and not full_path.is_symlink():
             try:
                 old_mode = stat_module.S_IMODE(full_path.stat().st_mode)
             except OSError:
@@ -194,7 +210,6 @@ class BaseEngine(abc.ABC):
     ):
         """Record conflict in database and spawn asynchronous desktop notification."""
         import inspect
-        import shutil
 
         archive_root = getattr(self, "sync_dir", None)
         if archive_root is not None:
@@ -210,6 +225,8 @@ class BaseEngine(abc.ABC):
                         local_file = self.db.get_file(r_path) if hasattr(self.db, "get_file") else None
                         expected_rev = local_file.get("server_revision") if isinstance(local_file, dict) else None
                         upload_source = c_file if (action == "local" and c_file.exists()) else target_path
+                        if upload_source != target_path and target_path.is_symlink():
+                            raise UnsafePathError(f"refusing to overwrite symlink: {target_path}")
 
                         target_fn = getattr(self.api.upload_file, "side_effect", None)
                         if not callable(target_fn) or isinstance(target_fn, type):
@@ -222,7 +239,7 @@ class BaseEngine(abc.ABC):
                         kwargs = {"expected_revision": expected_rev} if supports_expected else {}
                         new_rev = await self.api.upload_file(r_path, upload_source, **kwargs)
                         if upload_source != target_path and upload_source.exists():
-                            shutil.copy2(upload_source, target_path)
+                            atomic_copy_file(upload_source, target_path)
                         stat = target_path.stat()
                         sha = get_file_sha256(target_path)
                         rev_val = new_rev.get("revision") if isinstance(new_rev, dict) else new_rev
@@ -627,7 +644,8 @@ class BaseEngine(abc.ABC):
                 tmp_file = Path(tf.name)
             try:
                 try:
-                    await self.api.download_file_to_path(rel_path, tmp_file, expected_sha256=expected_sha)
+                    # "" rather than None: never write an unverified file when the hash is missing.
+                    await self.api.download_file_to_path(rel_path, tmp_file, expected_sha256=expected_sha or "")
                 except ValueError:
                     print(f"[{self.log_label}] Warning: hash mismatch for {rel_path}, not written", flush=True)
                     return False
@@ -649,9 +667,16 @@ class BaseEngine(abc.ABC):
             content = await self._fetch_verified(rel_path, expected_sha)
             if content is None:
                 return False
+            # Capture the mode first: before_replace may rename the local file away ([b]oth).
+            old_mode = None
+            if full_path.exists() and not full_path.is_symlink():
+                try:
+                    old_mode = stat_module.S_IMODE(full_path.stat().st_mode)
+                except OSError:
+                    pass
             if before_replace is not None:
                 before_replace()
-            self._atomic_write_bytes(full_path, content)
+            self._atomic_write_bytes(full_path, content, mode=old_mode)
             return True
 
     async def _initial_sync_entry(
@@ -807,8 +832,13 @@ class BaseEngine(abc.ABC):
         local_file: dict | None,
     ) -> None:
         """Safely handle a remote deletion according to local tracking and modifications."""
-        if not full_path.exists():
+        if not full_path.exists() and not full_path.is_symlink():
             self.db.delete_file(path)
+            return
+        elif full_path.is_symlink() or not full_path.is_file():
+            # A directory, FIFO or symlink is not the file the server deleted: hashing
+            # could block or follow the link, so leave it and its DB row alone.
+            print(f"[{self.log_label}] Warning: not deleting {path!r}: the server deleted it, but the local path is not a regular file (kept as is)", flush=True)
             return
         elif local_file and local_file['server_revision'] >= remote_rev:
             # Stale: the local copy is at least as new as this deletion.
@@ -928,10 +958,18 @@ class BaseEngine(abc.ABC):
 
     async def run(self) -> None:
         """Run initial reconcile followed by concurrent watch, SSE, and poll loops."""
-        if await self._reconcile_safely():
-            self._skip_next_connected_reconcile = True
-        await asyncio.gather(
-            self._watch_loop(),
-            self._sse_loop(),
-            self._poll_loop(),
-        )
+        try:
+            if await self._reconcile_safely():
+                self._skip_next_connected_reconcile = True
+            await gather_cancel_on_error(
+                self._watch_loop(),
+                self._sse_loop(),
+                self._poll_loop(),
+            )
+        finally:
+            # Stop pending conflict notifications so none outlives the engine and its client.
+            tasks = list(self._tasks)
+            for task in tasks:
+                task.cancel()
+            if tasks:
+                await asyncio.gather(*tasks, return_exceptions=True)

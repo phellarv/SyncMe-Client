@@ -1,5 +1,9 @@
 from pathlib import Path
+
+import pytest
+
 from client.archive import archive_file, list_archive, restore_file
+from client.pathsafe import UnsafePathError
 
 def test_archive_restore(tmp_path: Path):
     test_file = tmp_path / "test.txt"
@@ -177,3 +181,77 @@ def test_archive_no_collision_between_double_underscore_and_subdir(tmp_path: Pat
     restore_file(tmp_path, name_sub, "restored_sub.txt")
     assert (tmp_path / "restored_root.txt").read_text() == "root version"
     assert (tmp_path / "restored_sub.txt").read_text() == "sub version"
+
+
+# --- Plan 0001 step 6: restore_file hardening and sanitized CLI output ----------------------------
+
+def _archived(tmp_path: Path, name="doc.txt", content="archived"):
+    (tmp_path / name).write_text(content)
+    archive_name = archive_file(tmp_path, name)
+    (tmp_path / name).unlink()
+    return archive_name
+
+
+@pytest.mark.parametrize("target", ["/doc.txt", "\\doc.txt", "//doc.txt"])
+def test_restore_file_rejects_leading_separator(tmp_path: Path, target):
+    archive_name = _archived(tmp_path)
+    with pytest.raises(UnsafePathError):
+        restore_file(tmp_path, archive_name, target)
+    assert not (tmp_path / "doc.txt").exists()
+
+
+def test_restore_file_refuses_symlinked_target(tmp_path: Path):
+    archive_name = _archived(tmp_path)
+    outside = tmp_path.parent / f"{tmp_path.name}-outside.txt"
+    outside.write_text("do not touch")
+    (tmp_path / "doc.txt").symlink_to(outside)
+    with pytest.raises(UnsafePathError):
+        restore_file(tmp_path, archive_name, "doc.txt")
+    assert outside.read_text() == "do not touch"
+    assert (tmp_path / "doc.txt").is_symlink()
+
+
+def test_restore_file_refuses_symlinked_archive_entry(tmp_path: Path):
+    secret = tmp_path.parent / f"{tmp_path.name}-secret.txt"
+    secret.write_text("secret")
+    archive_dir = tmp_path / ".syncme" / "archive"
+    archive_dir.mkdir(parents=True)
+    (archive_dir / "evil_1").symlink_to(secret)
+    with pytest.raises(UnsafePathError):
+        restore_file(tmp_path, "evil_1", "leak.txt")
+    assert not (tmp_path / "leak.txt").exists()
+
+
+def test_restore_file_refuses_directory_archive_entry(tmp_path: Path):
+    (tmp_path / ".syncme" / "archive" / "adir_1").mkdir(parents=True)
+    with pytest.raises(FileNotFoundError):
+        restore_file(tmp_path, "adir_1", "x.txt")
+    assert not (tmp_path / "x.txt").exists()
+
+
+def test_restore_file_replaces_atomically_and_leaves_no_temp(tmp_path: Path):
+    archive_name = _archived(tmp_path, content="old version")
+    (tmp_path / "doc.txt").write_text("current")
+    restore_file(tmp_path, archive_name, "doc.txt")
+    assert (tmp_path / "doc.txt").read_text() == "old version"
+    assert not [p for p in tmp_path.iterdir() if p.name.startswith(".syncme-tmp-")]
+
+
+def test_archive_list_and_restore_cli_sanitize_terminal_output(tmp_path: Path):
+    from unittest.mock import patch, MagicMock
+    from click.testing import CliRunner
+    from client.cli import cli
+
+    evil = "x\x1b[31mred\u202e.txt_1"
+    archive_dir = tmp_path / ".syncme" / "archive"
+    archive_dir.mkdir(parents=True)
+    (archive_dir / evil).write_text("archived")  # e.g. left by an older client version
+    d_conf = MagicMock()
+    d_conf.local_path = tmp_path
+    d_conf.name = "default"
+    with patch("client.cli._get_engines", return_value=[(d_conf, MagicMock())]):
+        listed = CliRunner().invoke(cli, ["archive", "list"])
+        restored = CliRunner().invoke(cli, ["archive", "restore", evil, "ok.txt"])
+    assert listed.exit_code == 0, listed.output
+    for out in (listed.output, restored.output):
+        assert "\x1b" not in out and "\u202e" not in out

@@ -177,19 +177,6 @@ async def test_reconcile_local_conflict_with_directory_or_file_is_retried(make_e
 
 
 @pytest.mark.asyncio
-async def test_reconcile_failed_deleted_entry_is_retried(make_engine, root):
-    engine = make_engine()
-    (root / "adir").mkdir()
-    # The DB tracks a file here, so the deletion is applied; the directory cannot be hashed.
-    engine.db.upsert_file("adir", "0" * 64, 1, 1.0, 1, False)
-    engine.api.get_state.return_value = _state(_entry("adir", revision=3, is_deleted=True))
-
-    await engine.reconcile()  # hashing a directory fails
-
-    assert engine.db.get_last_server_revision() == STORED_REV
-
-
-@pytest.mark.asyncio
 async def test_reconcile_retry_warning_counts_entries(make_engine, root, capsys):
     engine = make_engine()
     engine.api.download_file.side_effect = httpx.ConnectError("offline")

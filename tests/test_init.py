@@ -198,3 +198,48 @@ async def test_initial_sync_skips_unreadable_file(sync_engine_uninit, tmp_path):
     assert summary["uploaded"] == 1
     sync_engine_uninit.api.upload_file.assert_called_once_with("ok.txt", b"hello", expected_revision=0)
 
+
+
+# --- Plan 0001 step 5: [b]oth keeps the local file mode ---------------------------------------
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("mode", [0o600, 0o755])
+async def test_initial_sync_both_preserves_mode_of_small_file(sync_engine_uninit, tmp_path, mode):
+    test_file = tmp_path / "conflict.txt"
+    test_file.write_text("local")
+    test_file.chmod(mode)
+    sync_engine_uninit.api.get_state.return_value = {
+        "files": [{"path": "conflict.txt", "revision": 1, "is_deleted": False, "sha256": get_sha256(b"server content")}],
+        "last_revision": 1,
+    }
+    sync_engine_uninit.api.download_file.return_value = b"server content"
+
+    await sync_engine_uninit.initial_sync(conflict_callback=lambda *a: "b")
+
+    assert test_file.read_text() == "server content"
+    assert test_file.stat().st_mode & 0o777 == mode
+
+
+def test_cli_init_conflict_prompt_sanitizes_path(monkeypatch):
+    from unittest.mock import MagicMock
+    evil = "x\x1b[31mred\u202e.txt"
+
+    async def initial_sync(cb):
+        cb(evil, {"size": 1, "mtime": 1}, {"size": 2, "mtime": 2})
+        return {"uploaded": 0, "downloaded": 0, "conflicts": 1, "unchanged": 0}
+
+    engine = MagicMock()
+    engine.db.is_initialized.return_value = False
+    engine.api.close = AsyncMock()
+    engine.files = None
+    engine.initial_sync = initial_sync
+    d_conf = MagicMock()
+    d_conf.name = "default"
+    d_conf.conflict_strategy = "ask"
+    with patch("client.cli.save_default_config"), \
+         patch("client.cli._require_server_config"), \
+         patch("client.cli._get_engines", return_value=[(d_conf, engine)]):
+        result = CliRunner().invoke(cli, ["init"], input="s\n")
+    assert result.exit_code == 0, result.output
+    assert "\x1b" not in result.output and "\u202e" not in result.output

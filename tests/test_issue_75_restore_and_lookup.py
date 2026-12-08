@@ -275,3 +275,24 @@ def test_history_supports_remote_path_for_standalone_files_with_directory_option
 
     assert result.exit_code == 0, result.output
     api.get_history.assert_called_once_with("config.fish", limit=50)
+
+
+# --- Plan 0001 step 6: _find_file_in_engines rejects the root and NFC-normalizes ----------------
+
+def test_find_file_in_engines_rejects_the_sync_root_itself(tmp_path):
+    d_conf = MagicMock()
+    d_conf.local_path = tmp_path
+    engine = MagicMock(spec=["db", "api"])
+    assert cli_module._find_file_in_engines([(d_conf, engine)], str(tmp_path)) == (None, None, None)
+
+
+def test_find_file_in_engines_nfc_normalizes_directory_match(tmp_path):
+    import unicodedata
+    d_conf = MagicMock()
+    d_conf.local_path = tmp_path
+    engine = MagicMock(spec=["db", "api"])
+    nfd = unicodedata.normalize("NFD", "café.txt")
+    (tmp_path / nfd).write_text("x")
+    found_engine, rel, _ = cli_module._find_file_in_engines([(d_conf, engine)], str(tmp_path / nfd))
+    assert found_engine is engine
+    assert rel == "café.txt" and unicodedata.is_normalized("NFC", rel)

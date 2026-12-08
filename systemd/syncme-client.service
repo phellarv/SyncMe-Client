@@ -9,6 +9,8 @@ ExecStart=%h/.local/bin/syncme-client run
 Restart=on-failure
 RestartSec=5
 RestartPreventExitStatus=78
+NoNewPrivileges=yes
+PrivateTmp=yes
 
 [Install]
 WantedBy=default.target

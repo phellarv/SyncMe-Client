@@ -139,7 +139,7 @@ async def test_notification_local_action(tmp_path: Path):
     Criterion 2: When user selects 'local':
     - `conflict_file` overwrites `server_file`.
     - `conflict_file` is removed.
-    - `on_resolve(rel_path, 'local')` is invoked if provided.
+    Without `on_resolve` the handler does the copy itself; with it, `on_resolve` owns the copy.
     """
     server_file = tmp_path / "notes.txt"
     conflict_file = tmp_path / "notes.conflict.999.txt"
@@ -153,14 +153,11 @@ async def test_notification_local_action(tmp_path: Path):
             return CommandResult(0, "local\n", "")
         return CommandResult(0, "", "")
 
-    on_resolve = MagicMock()
-
     await handle_conflict_notification(
         workspace="default",
         rel_path="notes.txt",
         server_file=server_file,
         conflict_file=conflict_file,
-        on_resolve=on_resolve,
         runner=mock_runner,
     )
 
@@ -170,9 +167,6 @@ async def test_notification_local_action(tmp_path: Path):
 
     # Assert conflict file removed
     assert not conflict_file.exists()
-
-    # Assert on_resolve invoked
-    on_resolve.assert_called_once_with("notes.txt", "local")
 
 
 @pytest.mark.asyncio
@@ -636,3 +630,79 @@ async def test_run_command_handles_oserror_cleanly():
     assert stdout == ""
 
 
+
+
+# Plan 0001 step 3: with on_resolve, the callback owns the copy (under the engine lock).
+
+@pytest.mark.asyncio
+async def test_notification_local_action_does_not_copy_again_after_on_resolve(tmp_path: Path):
+    server_file = tmp_path / "notes.txt"
+    conflict_file = tmp_path / "notes.conflict.999.txt"
+    server_file.write_text("old server content")
+    conflict_file.write_text("new local content to keep")
+
+    async def runner(cmd):
+        return CommandResult(0, "local\n" if cmd[0] == "notify-send" else "", "")
+
+    async def on_resolve(rel_path, action):
+        server_file.write_text(conflict_file.read_text())
+        # A later sync writes a newer server version once the engine lock is released.
+        server_file.write_text("newer server content")
+
+    await handle_conflict_notification(
+        workspace="default",
+        rel_path="notes.txt",
+        server_file=server_file,
+        conflict_file=conflict_file,
+        on_resolve=on_resolve,
+        runner=runner,
+    )
+
+    assert server_file.read_text() == "newer server content"
+    assert not conflict_file.exists()
+
+
+@pytest.mark.asyncio
+async def test_notification_local_action_without_on_resolve_copies(tmp_path: Path):
+    server_file = tmp_path / "notes.txt"
+    conflict_file = tmp_path / "notes.conflict.999.txt"
+    server_file.write_text("old server content")
+    conflict_file.write_text("new local content to keep")
+
+    async def runner(cmd):
+        return CommandResult(0, "local\n" if cmd[0] == "notify-send" else "", "")
+
+    await handle_conflict_notification(
+        workspace="default",
+        rel_path="notes.txt",
+        server_file=server_file,
+        conflict_file=conflict_file,
+        runner=runner,
+    )
+
+    assert server_file.read_text() == "new local content to keep"
+    assert not conflict_file.exists()
+
+
+@pytest.mark.asyncio
+async def test_notification_local_action_without_on_resolve_refuses_symlink(tmp_path: Path):
+    outside = tmp_path / "outside.txt"
+    outside.write_text("do not touch")
+    server_file = tmp_path / "notes.txt"
+    server_file.symlink_to(outside)
+    conflict_file = tmp_path / "notes.conflict.999.txt"
+    conflict_file.write_text("new local content to keep")
+
+    async def runner(cmd):
+        return CommandResult(0, "local\n" if cmd[0] == "notify-send" else "", "")
+
+    await handle_conflict_notification(
+        workspace="default",
+        rel_path="notes.txt",
+        server_file=server_file,
+        conflict_file=conflict_file,
+        runner=runner,
+    )
+
+    assert outside.read_text() == "do not touch"
+    assert conflict_file.exists()

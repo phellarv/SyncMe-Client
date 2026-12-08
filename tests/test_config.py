@@ -280,3 +280,45 @@ workspace = "dotfiles"
 
 
 
+
+
+# --- Plan 0001 step 6: FileConfig.remote_path and ServerConfig number validation -----------------
+
+@pytest.mark.parametrize("remote", ["", "/", "//", "..", "../x", "a/../b", "a\\b", "a\x00b"])
+def test_file_config_rejects_unsafe_remote_path(tmp_path, remote):
+    from pydantic import ValidationError
+    from client.config import FileConfig
+    with pytest.raises(ValidationError):
+        FileConfig(local_path=tmp_path / "a.txt", remote_path=remote)
+
+
+def test_file_config_accepts_nested_remote_path_and_default(tmp_path):
+    from client.config import FileConfig
+    assert FileConfig(local_path=tmp_path / "a.txt", remote_path="/dir/a.txt").remote_path == "dir/a.txt"
+    assert FileConfig(local_path=tmp_path / "a.txt").remote_path == "a.txt"
+
+
+@pytest.mark.parametrize("field", ["debounce_seconds", "request_timeout"])
+@pytest.mark.parametrize("value", [0, -1, float("nan"), float("inf")])
+def test_server_config_rejects_non_positive_or_non_finite(field, value):
+    from pydantic import ValidationError
+    from client.config import ServerConfig
+    with pytest.raises(ValidationError):
+        ServerConfig(**{field: value})
+
+
+def test_server_config_poll_interval_must_be_non_negative():
+    from pydantic import ValidationError
+    from client.config import ServerConfig
+    with pytest.raises(ValidationError):
+        ServerConfig(poll_interval_seconds=-1)
+    assert ServerConfig(poll_interval_seconds=0).poll_interval_seconds == 0
+    assert ServerConfig(debounce_seconds=0.5, request_timeout=10).request_timeout == 10
+
+
+@pytest.mark.parametrize("value", ["nan", "inf", "0", "-5"])
+def test_request_timeout_env_override_is_validated(tmp_path, monkeypatch, value):
+    from client.config import ConfigError
+    monkeypatch.setenv("SYNCME_REQUEST_TIMEOUT", value)
+    with pytest.raises(ConfigError):
+        load_config(tmp_path / "missing.toml")

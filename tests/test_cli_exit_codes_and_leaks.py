@@ -159,3 +159,93 @@ def test_history_closes_all_engines_including_non_matching(tmp_path: Path):
     e1.api.close.assert_awaited_once()
     e2.db.close.assert_called_once()
     e2.api.close.assert_awaited_once()
+
+
+# --- Plan 0001 step 4: siblings are cancelled and every APIClient is closed ---------------------
+
+
+def _engine(initialized=True):
+    engine = MagicMock()
+    engine.db = MagicMock()
+    engine.db.is_initialized.return_value = initialized
+    engine.api = MagicMock()
+    engine.api.close = AsyncMock()
+    engine.reconcile = AsyncMock()
+    return engine
+
+
+def _conf(name):
+    d_conf = MagicMock()
+    d_conf.name = name
+    d_conf.conflict_strategy = "ask"
+    return d_conf
+
+
+def test_run_cancels_other_engines_when_one_fails():
+    import asyncio
+
+    cancelled = []
+
+    async def hang():
+        try:
+            await asyncio.Event().wait()
+        except asyncio.CancelledError:
+            cancelled.append("b")
+            raise
+
+    a, b = _engine(), _engine()
+    a.run = AsyncMock(side_effect=RuntimeError("engine a died"))
+    b.run = hang
+    # The engines must be stopped before their clients are closed under them.
+    closed_while_running = []
+    b.api.close = AsyncMock(side_effect=lambda: closed_while_running.append(not cancelled))
+    with patch("client.cli._require_server_config"), \
+         patch("client.cli._get_engines", return_value=[(_conf("a"), a), (_conf("b"), b)]):
+        result = CliRunner().invoke(cli, ["run"])
+
+    assert result.exit_code != 0
+    assert cancelled == ["b"]
+    assert closed_while_running == [False]
+    a.api.close.assert_awaited()
+    b.api.close.assert_awaited()
+
+
+def test_sync_checks_every_engine_is_initialized_before_syncing_and_closes_all():
+    a, b, c = _engine(), _engine(initialized=False), _engine()
+    with patch("client.cli._require_server_config"), \
+         patch("client.cli._get_engines", return_value=[(_conf("a"), a), (_conf("b"), b), (_conf("c"), c)]):
+        result = CliRunner().invoke(cli, ["sync"])
+
+    assert result.exit_code == 1
+    a.reconcile.assert_not_awaited()
+    for engine in (a, b, c):
+        engine.api.close.assert_awaited()
+        engine.db.close.assert_called()
+
+
+def test_sync_closes_remaining_api_clients_when_an_engine_fails():
+    a, b = _engine(), _engine()
+    a.reconcile.side_effect = _http_401()
+    with patch("client.cli._require_server_config"), \
+         patch("client.cli._get_engines", return_value=[(_conf("a"), a), (_conf("b"), b)]):
+        result = CliRunner().invoke(cli, ["sync"])
+
+    assert result.exit_code == EXIT_AUTH
+    b.reconcile.assert_not_awaited()
+    b.api.close.assert_awaited()
+    b.db.close.assert_called()
+
+
+def test_init_closes_remaining_api_clients_when_an_engine_fails():
+    a, b = _engine(initialized=False), _engine(initialized=False)
+    a.initial_sync = AsyncMock(side_effect=_http_401())
+    b.initial_sync = AsyncMock(return_value={"uploaded": 0, "downloaded": 0, "conflicts": 0, "unchanged": 0})
+    with patch("client.cli.save_default_config"), \
+         patch("client.cli._require_server_config"), \
+         patch("client.cli._get_engines", return_value=[(_conf("a"), a), (_conf("b"), b)]):
+        result = CliRunner().invoke(cli, ["init"])
+
+    assert result.exit_code == EXIT_AUTH
+    b.initial_sync.assert_not_awaited()
+    b.api.close.assert_awaited()
+    b.db.close.assert_called()

@@ -206,3 +206,150 @@ def test_default_file_mode_does_not_call_os_umask_on_linux(monkeypatch):
     mode = BaseEngine._default_file_mode()
     assert 0 <= mode <= 0o666
 
+
+
+# Plan 0001 step 2: server deletions must not touch directories or symlinks.
+
+def test_apply_server_deletion_keeps_local_directory(tmp_path: Path):
+    db = MagicMock()
+    engine = DummyEngine("test_ws", db, MagicMock())
+    local_dir = tmp_path / "doc.txt"
+    local_dir.mkdir()
+    (local_dir / "inner.txt").write_text("keep")
+
+    engine.apply_server_deletion("doc.txt", local_dir, remote_rev=5, local_file={"server_revision": 2, "sha256": "abc"})
+
+    assert (local_dir / "inner.txt").read_text() == "keep"
+    assert engine.archived == []
+    db.delete_file.assert_not_called()
+
+
+def test_apply_server_deletion_keeps_local_symlink(tmp_path: Path):
+    db = MagicMock()
+    engine = DummyEngine("test_ws", db, MagicMock())
+    outside = tmp_path / "outside.txt"
+    outside.write_text("tracked content")
+    link = tmp_path / "doc.txt"
+    link.symlink_to(outside)
+
+    # Even when the link target's hash matches the tracked sha, the link is left alone.
+    engine.apply_server_deletion("doc.txt", link, remote_rev=5, local_file={"server_revision": 2, "sha256": get_file_sha256(outside)})
+
+    assert link.is_symlink()
+    assert outside.read_text() == "tracked content"
+    assert engine.archived == []
+    db.delete_file.assert_not_called()
+
+
+def test_apply_server_deletion_keeps_dangling_symlink(tmp_path: Path):
+    db = MagicMock()
+    engine = DummyEngine("test_ws", db, MagicMock())
+    link = tmp_path / "doc.txt"
+    link.symlink_to(tmp_path / "nowhere")
+
+    engine.apply_server_deletion("doc.txt", link, remote_rev=5, local_file={"server_revision": 2, "sha256": "abc"})
+
+    assert link.is_symlink()
+    db.delete_file.assert_not_called()
+
+
+@pytest.mark.asyncio
+async def test_reconcile_deletion_with_local_io_error_is_retried(tmp_path: Path, monkeypatch):
+    # Same intent as test_engine_retry.test_reconcile_failed_deleted_entry_is_retried, but the
+    # I/O error comes from hashing a regular file: a directory is now a deliberate skip.
+    import client.base_engine as base_engine_mod
+    from client.db import LocalDB
+    from client.engine import SyncEngine
+
+    root = tmp_path / "sync"
+    root.mkdir()
+    (root / "doc.txt").write_text("x")
+    db = LocalDB(root / ".syncme" / "local_state.db")
+    db.set_initialized(True)
+    db.set_last_server_revision(1)
+    db.upsert_file("doc.txt", "0" * 64, 1, 1.0, 1, False)
+    api = AsyncMock()
+    api.get_state.return_value = {"latest_revision": 3, "files": [{"path": "doc.txt", "revision": 3, "is_deleted": True}]}
+    engine = SyncEngine(root, db, api)
+
+    def boom(path):
+        raise PermissionError("unreadable")
+
+    monkeypatch.setattr(base_engine_mod, "get_file_sha256", boom)
+    await engine.reconcile()
+
+    assert db.get_last_server_revision() == 1
+    assert (root / "doc.txt").exists()
+    db.close()
+
+
+@pytest.mark.asyncio
+async def test_conflict_resolution_refuses_symlinked_target(tmp_path: Path):
+    from client.db import LocalDB
+    db = LocalDB(tmp_path / "state.db")
+    db.upsert_file("doc.txt", "sha_server", 6, 100.0, 4, False)
+    api = AsyncMock()
+    api.upload_file.return_value = {"revision": 5}
+    engine = DummyEngine("test_ws", db, api)
+
+    outside = tmp_path / "outside.txt"
+    outside.write_text("do not touch")
+    server_file = tmp_path / "doc.txt"
+    server_file.symlink_to(outside)
+    conflict_file = tmp_path / "doc.conflict.1.txt"
+    conflict_file.write_text("local_winner")
+
+    captured_cb = None
+
+    async def fake_notify(workspace, rel_path, server_file, conflict_file, on_resolve=None, runner=None):
+        nonlocal captured_cb
+        captured_cb = on_resolve
+
+    with patch("client.base_engine.handle_conflict_notification", side_effect=fake_notify):
+        engine.record_and_spawn_conflict("doc.txt", server_file, conflict_file)
+        await engine._tasks.pop()
+
+    with pytest.raises(Exception):
+        await captured_cb("doc.txt", "local")
+    assert outside.read_text() == "do not touch"
+    assert server_file.is_symlink()
+    assert conflict_file.read_text() == "local_winner"
+    api.upload_file.assert_not_called()
+    db.close()
+
+
+# Plan 0001 step 5: size-less 409 revision_mismatch downloads stream.
+
+@pytest.mark.asyncio
+async def test_should_stream_download_without_size_on_real_api_client():
+    from client.api import APIClient
+    api = APIClient("https://sync.example.org", "k" * 43, "laptop")
+    try:
+        engine = DummyEngine("test_ws", MagicMock(), api)
+        assert engine._should_stream_download({"path": "a", "revision": 3, "sha256": "x"}) is True
+        assert engine._should_stream_download({"path": "a", "size": 10}) is False
+        assert engine._should_stream_download({"path": "a", "size": STREAM_THRESHOLD + 1}) is True
+    finally:
+        await api.close()
+
+
+def test_should_stream_download_without_size_on_mock_api_stays_buffered():
+    engine = DummyEngine("test_ws", MagicMock(), AsyncMock())
+    assert engine._should_stream_download({"path": "a", "revision": 3}) is False
+
+
+@pytest.mark.asyncio
+async def test_initial_sync_stream_without_sha256_is_not_written(tmp_path: Path):
+    # A size-less entry now streams; a missing hash must still refuse the write.
+    from client.api import APIClient
+    api = APIClient("https://sync.example.org", "k" * 43, "laptop")
+    api.client = httpx.AsyncClient(transport=httpx.MockTransport(lambda request: httpx.Response(200, content=b"unverified")))
+    try:
+        engine = DummyEngine("test_ws", MagicMock(), api)
+        target = tmp_path / "a.txt"
+        ok = await engine._download_for_initial_sync("a.txt", target, {"path": "a.txt", "revision": 1})
+    finally:
+        await api.close()
+    assert ok is False
+    assert not target.exists()
+    assert [p.name for p in tmp_path.iterdir()] == []

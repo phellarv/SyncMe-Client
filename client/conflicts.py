@@ -2,11 +2,12 @@ import difflib
 import click
 import asyncio
 import inspect
-import shutil
 import os
 import hashlib
 import unicodedata
 from pathlib import Path
+
+from client.pathsafe import UnsafePathError, atomic_copy_file
 
 _TERMINAL_UNSAFE_CATEGORIES = frozenset({"Cc", "Cf", "Zl", "Zp"})
 
@@ -33,7 +34,7 @@ class ConflictResolver:
         from client.base_engine import get_file_sha256
         return get_file_sha256(Path(path))
 
-    async def _upload_with_expected_rev(self, rel_path: str, file_path: str, expected_rev):
+    async def _upload_with_expected_rev(self, rel_path: str, file_path: Path, expected_rev):
         target_fn = getattr(self.api.upload_file, "side_effect", None)
         if not callable(target_fn) or isinstance(target_fn, type):
             target_fn = self.api.upload_file
@@ -64,11 +65,18 @@ class ConflictResolver:
         if action == 'local':
             if not os.path.exists(conflict_file):
                 return False
+            # Never write through a symlink planted at the target path.
+            if os.path.islink(server_file):
+                return False
             if self.api:
-                res = await self._upload_with_expected_rev(rel_path, conflict_file, expected_rev)
+                # Pass a Path so APIClient streams the file bytes, not the path string.
+                res = await self._upload_with_expected_rev(rel_path, Path(conflict_file), expected_rev)
                 if res and 'revision' in res:
                     rev = res['revision']
-                    shutil.copy2(conflict_file, server_file)
+                    try:
+                        atomic_copy_file(conflict_file, server_file)
+                    except UnsafePathError:
+                        return False
                     sha256 = self._compute_sha256(server_file)
                     st = os.stat(server_file)
                     self.db.upsert_file(rel_path, sha256, st.st_size, st.st_mtime, rev, False)
@@ -81,7 +89,10 @@ class ConflictResolver:
                 else:
                     return False
             else:
-                shutil.copy2(conflict_file, server_file)
+                try:
+                    atomic_copy_file(conflict_file, server_file)
+                except UnsafePathError:
+                    return False
                 try:
                     os.unlink(conflict_file)
                 except OSError:
@@ -122,7 +133,7 @@ class ConflictResolver:
                 if after_hash == before_hash:
                     return False
                 if self.api:
-                    res = await self._upload_with_expected_rev(rel_path, server_file, expected_rev)
+                    res = await self._upload_with_expected_rev(rel_path, Path(server_file), expected_rev)
                     if res and 'revision' in res:
                         rev = res['revision']
                         sha256 = after_hash

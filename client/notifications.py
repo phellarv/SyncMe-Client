@@ -6,6 +6,8 @@ from html import escape
 from pathlib import Path
 from typing import Any, Callable, Optional
 
+from client.pathsafe import UnsafePathError
+
 
 # Control, format (bidi overrides, zero-width characters), line and paragraph separator characters.
 _REPLACED_CATEGORIES = frozenset({"Cc", "Cf", "Zl", "Zp"})
@@ -181,7 +183,11 @@ async def handle_conflict_notification(
 
         elif action == "local":
             await _invoke_on_resolve(on_resolve, rel_path, "local")
-            if conflict_file.exists():
+            # With on_resolve, the engine callback already copied the file under its lock;
+            # a second, unlocked copy here could overwrite a newer download.
+            if on_resolve is None and conflict_file.exists():
+                if server_file.is_symlink():
+                    raise UnsafePathError(f"refusing to overwrite symlink: {server_file}")
                 await asyncio.to_thread(shutil.copy2, conflict_file, server_file)
             await asyncio.to_thread(conflict_file.unlink, missing_ok=True)
 

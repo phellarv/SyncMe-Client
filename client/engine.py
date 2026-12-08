@@ -127,29 +127,34 @@ class SyncEngine(BaseEngine):
             else:
                 local_entries, seen_paths = await asyncio.to_thread(self._scan_local_tree)
 
-                active_files = [
-                    f for f in self.db.get_all_files()
-                    if not f['is_deleted'] and not self.is_ignored(f['path'])
-                ]
-                missing_files = [
-                    f for f in active_files
-                    if f['path'] not in seen_paths
-                    and not (self.sync_dir / f['path']).exists()
-                    and not (self.sync_dir / f['path']).is_symlink()
-                ]
-                total_active = len(active_files)
-                missing_count = len(missing_files)
-
-                if total_active >= 5 and (missing_count == total_active or missing_count / total_active > 0.5):
-                    print(
-                        f"[{self.sync_dir.name}] Warning: mass deletion threshold exceeded "
-                        f"({missing_count}/{total_active} files missing), skipping local deletion pass to prevent catastrophic data loss",
-                        flush=True,
-                    )
+                # Re-check after the scan: a directory that vanished meanwhile (e.g. an
+                # unmounted drive) makes every tracked file look deleted.
+                if not self.sync_dir.is_dir():
+                    print(f"[{self.sync_dir.name}] Warning: sync directory disappeared during the scan, skipping local deletions", flush=True)
                 else:
-                    for local_file in missing_files:
-                        rel_path = local_file['path']
-                        await self._delete_remote_file(rel_path, local_file['server_revision'])
+                    active_files = [
+                        f for f in self.db.get_all_files()
+                        if not f['is_deleted'] and not self.is_ignored(f['path'])
+                    ]
+                    missing_files = [
+                        f for f in active_files
+                        if f['path'] not in seen_paths
+                        and not (self.sync_dir / f['path']).exists()
+                        and not (self.sync_dir / f['path']).is_symlink()
+                    ]
+                    total_active = len(active_files)
+                    missing_count = len(missing_files)
+
+                    if total_active >= 5 and (missing_count == total_active or missing_count / total_active > 0.5):
+                        print(
+                            f"[{self.sync_dir.name}] Warning: mass deletion threshold exceeded "
+                            f"({missing_count}/{total_active} files missing), skipping local deletion pass to prevent catastrophic data loss",
+                            flush=True,
+                        )
+                    else:
+                        for local_file in missing_files:
+                            rel_path = local_file['path']
+                            await self._delete_remote_file(rel_path, local_file['server_revision'])
 
             # 3. Process local changes
             for rel_path, full_path in local_entries:
@@ -236,11 +241,11 @@ class SyncEngine(BaseEngine):
 
     async def _watch_loop(self):
         try:
-            self.watcher.start()
-        except OSError as e:
-            print(f"[{self.sync_dir.name}] Warning: failed to start watcher: {e}", flush=True)
-            return
-        try:
+            try:
+                self.watcher.start()
+            except OSError as e:
+                print(f"[{self.sync_dir.name}] Warning: failed to start watcher: {e}", flush=True)
+                return
             async for batch in self.watcher.get_batches():
                 print(f"[{self.sync_dir.name}] Local changes detected ({len(batch)} items) - reconciling...", flush=True)
                 await self._reconcile_safely()
